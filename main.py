@@ -2444,39 +2444,94 @@ def archive_needs_password(archive_path, ext):
         pass
     return False
 
+def find_7z_binary():
+    """العثور على 7-Zip/7zz المثبت على السيرفر."""
+    return shutil.which("7z") or shutil.which("7zz") or shutil.which("7za")
+
+
+def extract_with_7z(archive_path, extract_dir, password=None):
+    """فك الأرشيف بمحرك 7-Zip لدعم طرق الضغط التي لا تدعمها zipfile."""
+    binary = find_7z_binary()
+    if not binary:
+        raise FileNotFoundError("برنامج 7-Zip غير مثبت على السيرفر")
+    cmd = [binary, "x", str(archive_path), f"-o{extract_dir}", "-y", "-bd", "-bb0"]
+    if password:
+        cmd.append(f"-p{password}")
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60 * 60)
+    if result.returncode != 0:
+        # لا نعرض كلمة المرور أو تفاصيل قد تحتوي بيانات حساسة.
+        details = (result.stderr or result.stdout or "").strip()
+        details = details[-1200:] if details else "7-Zip لم يتمكن من فك الأرشيف."
+        raise RuntimeError(details)
+
+
 async def extract_archive(archive_path, extract_dir, ext, password=None):
-    """فك ضغط أي أرشيف مدعوم"""
+    """فك ZIP/RAR/7z باستخدام 7-Zip أولاً ثم المكتبات كحل احتياطي."""
     extract_dir = Path(extract_dir)
     extract_dir.mkdir(parents=True, exist_ok=True)
     archive_path = Path(archive_path)
     pwd = password.encode() if password else None
 
-    if ext == ".zip":
-        def _do():
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                if pwd:
-                    zf.extractall(extract_dir, pwd=pwd)
-                else:
-                    zf.extractall(extract_dir)
-        await asyncio.to_thread(_do)
+    # 7-Zip يدعم طرق ضغط أكثر من zipfile، لذلك نجربه أولاً لكل الصيغ.
+    if find_7z_binary():
+        try:
+            await asyncio.to_thread(extract_with_7z, archive_path, extract_dir, password)
+            return
+        except Exception as seven_zip_error:
+            # جرّب المكتبة المناسبة كحل احتياطي قبل إرجاع الخطأ.
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            fallback_error = None
+            try:
+                if ext == ".zip":
+                    def _do_zip():
+                        with zipfile.ZipFile(archive_path, "r") as zf:
+                            zf.extractall(extract_dir, pwd=pwd)
+                    await asyncio.to_thread(_do_zip)
+                    return
+                elif ext == ".7z" and PY7ZR_OK:
+                    def _do_7z():
+                        with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
+                            sz.extractall(extract_dir)
+                    await asyncio.to_thread(_do_7z)
+                    return
+                elif ext == ".rar" and RARFILE_OK:
+                    def _do_rar():
+                        with rarfile.RarFile(archive_path) as rf:
+                            if password:
+                                rf.setpassword(password)
+                            rf.extractall(extract_dir)
+                    await asyncio.to_thread(_do_rar)
+                    return
+            except Exception as error:
+                fallback_error = error
+            raise RuntimeError(
+                f"فشل 7-Zip والمكتبة الاحتياطية. 7-Zip: {seven_zip_error}; "
+                f"المكتبة: {fallback_error or 'لا توجد مكتبة احتياطية مناسبة'}"
+            )
 
+    # عند عدم تثبيت 7-Zip نستخدم المكتبات الحالية.
+    if ext == ".zip":
+        def _do_zip():
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(extract_dir, pwd=pwd)
+        await asyncio.to_thread(_do_zip)
     elif ext == ".7z":
         if not PY7ZR_OK:
-            raise RuntimeError("مكتبة py7zr غير مثبتة. شغّل: pip install py7zr")
-        def _do():
+            raise RuntimeError("مكتبة py7zr غير مثبتة، وبرنامج 7-Zip غير موجود على السيرفر.")
+        def _do_7z():
             with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
                 sz.extractall(extract_dir)
-        await asyncio.to_thread(_do)
-
+        await asyncio.to_thread(_do_7z)
     elif ext == ".rar":
         if not RARFILE_OK:
-            raise RuntimeError("مكتبة rarfile غير مثبتة. شغّل: pip install rarfile")
-        def _do():
+            raise RuntimeError("مكتبة rarfile غير مثبتة، وبرنامج 7-Zip غير موجود على السيرفر.")
+        def _do_rar():
             with rarfile.RarFile(archive_path) as rf:
                 if password:
                     rf.setpassword(password)
                 rf.extractall(extract_dir)
-        await asyncio.to_thread(_do)
+        await asyncio.to_thread(_do_rar)
     else:
         raise ValueError(f"صيغة غير مدعومة: {ext}")
 
