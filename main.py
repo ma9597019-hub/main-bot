@@ -72,7 +72,10 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
 # Attach a Volume with Mount Path=/data and set DATA_DIR=/data in Variables.
 # All Telegram login sessions (bot + user accounts) are stored under this folder.
 # Downloads and intermediate conversion files remain temporary by design.
-DATA_DIR = Path(os.getenv("DATA_DIR", str(Path(__file__).resolve().parent / "data"))).resolve()
+# Railway: default to the mounted persistent volume. Locally, keep data beside the script.
+_IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID") or os.getenv("RAILWAY_SERVICE_ID"))
+_DEFAULT_DATA_DIR = "/data" if _IS_RAILWAY else str(Path(__file__).resolve().parent / "data")
+DATA_DIR = Path(os.getenv("DATA_DIR", _DEFAULT_DATA_DIR)).resolve()
 TEMP_DIR = Path(os.getenv("TEMP_DIR", "/tmp/telegram_bot_temp")).resolve()
 SESSIONS_DIR = DATA_DIR / "user_sessions"
 RECORDINGS_DIR = DATA_DIR / "recordings"
@@ -80,6 +83,23 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+# Fail loudly if the persistent data directory is not writable; otherwise sessions
+# could silently be written to an ephemeral deployment filesystem.
+try:
+    _probe = DATA_DIR / ".write_test"
+    _probe.write_text("ok", encoding="utf-8")
+    _probe.unlink(missing_ok=True)
+except OSError as data_error:
+    raise RuntimeError(
+        f"مجلد حفظ الجلسات غير قابل للكتابة: {DATA_DIR}. "
+        "في Railway اربط Volume على /data واضبط DATA_DIR=/data."
+    ) from data_error
+
+if _IS_RAILWAY and DATA_DIR != Path("/data"):
+    print(f"⚠️ تنبيه: DATA_DIR={DATA_DIR} وليس /data. تأكد أنه مسار Railway Volume دائم.")
+else:
+    print(f"💾 مجلد الجلسات الدائم: {SESSIONS_DIR}")
 
 # One-time migration: preserve sessions from the old local data folder when it
 # is still present during the first deployment with a Railway Volume.
@@ -530,7 +550,7 @@ def build_keyboard(user_id):
             InlineKeyboardButton("🔀 تغيير الصيغة", callback_data="pick_compress_fmt"),
             InlineKeyboardButton("✏️ تسمية",        callback_data="rename_zip"),
         ],
-        [InlineKeyboardButton("📂 فك ضغط (ZIP / RAR / 7z)",    callback_data="unzip_help")],
+        [InlineKeyboardButton("🔓 فك وإعادة ضغط بدون باسورد", callback_data="unzip_help")],
 
         # ── قسم: الفيديو ────────────────────────────
         [InlineKeyboardButton("━━━━  🎬 الفيديو  ━━━━", callback_data="noop")],
@@ -786,7 +806,7 @@ async def show_start_message(client, chat_id, first_name):
             "🚀 **بوت للسحب والضغط مع دعم القنوات الخاصة التي يملك حسابك صلاحية الوصول إليها**.\n\n"
             f"🔐 **حالة الحساب:** {status_text}\n\n"
             "📁 أرسل روابط تلغرام، أو وجه رسالة من قناة خاصة، أو ملفات مباشرة.\n"
-            "📂 فك ضغط: ZIP • RAR • 7z (مع دعم كلمة المرور)\n"
+            "🔓 فك الأرشيف وإعادة ضغطه 7z بدون كلمة مرور: ZIP • RAR • 7z\n"
             "🚀 السحب المتعدد: بدل ما تبعت رابط رابط، ابعت أول رابط وآخر رابط."
         ),
         reply_markup=build_keyboard(chat_id)
@@ -1078,12 +1098,12 @@ async def multi_scrape_help_callback(client, callback_query):
 async def unzip_help_callback(client, callback_query):
     await callback_query.answer()
     await callback_query.message.reply_text(
-        "📂 **فك الضغط المتعدد الصيغ**\n\n"
+        "🔓 **فك الأرشيف وإعادة ضغطه بدون كلمة مرور**\n\n"
         "✅ الصيغ المدعومة: `.zip` | `.rar` | `.7z`\n\n"
         "أرسل أي ملف مضغوط هنا، وبعد اكتمال التحميل:\n"
-        "• **بدون باسورد:** يظهر لك زر 📂 فك الضغط مباشرة.\n"
-        "• **بباسورد:** يطلب منك كلمة المرور تلقائياً، أرسلها وسيفك الضغط.\n\n"
-        "🔑 يدعم أرشيفات مشفرة بكلمة مرور لجميع الصيغ."
+        "• إذا كان محمياً، أرسل كلمة المرور.\n"
+        "• سيستخرج البوت الملفات ثم يجمعها في أرشيف `.7z` جديد بدون كلمة مرور.\n"
+        "• سيُرسل لك الأرشيف الجديد كملف واحد."
     )
 
 @bot.on_callback_query(filters.regex("^multi_execute_help$"))
@@ -1423,6 +1443,11 @@ async def handle_text(client, message):
 
     if state == "waiting_archive_password":
         password = text.strip()
+        # احذف رسالة كلمة المرور من المحادثة بعد قراءتها لتقليل بقاء السر في سجل الشات.
+        try:
+            await message.delete()
+        except Exception:
+            pass
         arch_info = users[user_id].get("pending_archive")
         if not arch_info:
             users[user_id]["state"] = None
@@ -1435,8 +1460,7 @@ async def handle_text(client, message):
             await message.reply_text("❌ الملف غير موجود. أرسله من جديد.", reply_markup=build_keyboard(user_id))
             return
         users[user_id]["state"] = None
-        users[user_id].pop("pending_archive", None)
-        status_msg = await message.reply_text("🔐 جاري فك الضغط بكلمة المرور...")
+        status_msg = await message.reply_text("🔐 جاري فك الضغط وإعادة الضغط بدون كلمة مرور...")
         await do_extract_and_send(client, user_id, archive_path, arch_info["ext"], status_msg, password=password)
         return
 
@@ -2563,41 +2587,83 @@ async def receive_archive_file(client, message):
     except Exception as error:
         await status_msg.edit_text(f"❌ فشل تحميل الملف:\n`{error}`")
 
+def create_unlocked_7z(source_dir, out_path):
+    """إنشاء أرشيف 7z جديد بدون كلمة مرور مع الحفاظ على المجلدات الداخلية."""
+    if not PY7ZR_OK:
+        raise RuntimeError("مكتبة py7zr غير مثبتة. أضف py7zr إلى requirements.txt")
+    source_dir = Path(source_dir)
+    out_path = Path(out_path)
+    files = [p for p in source_dir.rglob("*") if p.is_file()]
+    with py7zr.SevenZipFile(out_path, mode="w") as sz:
+        for file_path in files:
+            sz.write(file_path, arcname=file_path.relative_to(source_dir).as_posix())
+    return len(files)
+
+
 async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, password=None):
-    """فك الضغط وأرسل الملفات — مشترك بين الـ callback والـ text handler"""
+    """فك الأرشيف ثم إعادة ضغطه في 7z بدون كلمة مرور وإرساله."""
     archive_path = Path(archive_path)
-    extract_dir = archive_path.parent / "extracted"
+    extract_dir = archive_path.parent / f"extracted_{user_id}"
+    output_path = archive_path.parent / f"{archive_path.stem}_unlocked.7z"
     ext_label = ext.upper().lstrip(".")
     try:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        output_path.unlink(missing_ok=True)
         await status_msg.edit_text(f"⏳ جاري فك ضغط {ext_label}...")
         await extract_archive(archive_path, extract_dir, ext, password=password)
         extracted_files = [p for p in extract_dir.rglob("*") if p.is_file()]
         if not extracted_files:
-            await status_msg.edit_text("⚠️ الأرشيف فارغ أو فشل استخراج الملفات.", reply_markup=build_keyboard(user_id))
-            return
-        await status_msg.edit_text(f"📤 جاري إرسال `{len(extracted_files)}` ملف...")
-        sent = 0
-        for file_path in extracted_files:
-            try:
-                await client.send_document(
-                    chat_id=user_id,
-                    document=str(file_path),
-                    file_name=file_path.name,
-                    caption=f"📄 `{file_path.name}`"
-                )
-                sent += 1
-            except Exception:
-                pass
-        shutil.rmtree(extract_dir, ignore_errors=True)
+            await status_msg.edit_text("⚠️ الأرشيف فارغ أو لا يحتوي على ملفات.", reply_markup=build_keyboard(user_id))
+            return False
+
+        await status_msg.edit_text(
+            f"🗜️ تم استخراج `{len(extracted_files)}` ملف.\n"
+            "⏳ جاري إعادة ضغطها بصيغة 7z بدون كلمة مرور..."
+        )
+        await asyncio.to_thread(create_unlocked_7z, extract_dir, output_path)
+        out_size = output_path.stat().st_size
+        await status_msg.edit_text(
+            "📤 جاري إرسال الأرشيف الجديد بدون كلمة مرور...\n"
+            f"📦 الحجم: `{format_size(out_size)}`"
+        )
+        await client.send_document(
+            chat_id=user_id,
+            document=str(output_path),
+            file_name=output_path.name,
+            caption="✅ تم فك الحماية وإعادة ضغط المحتويات بصيغة 7z بدون كلمة مرور."
+        )
+
+        users[user_id]["state"] = None
+        users[user_id].pop("pending_archive", None)
+        users[user_id].pop("archive_password", None)
         archive_path.unlink(missing_ok=True)
-        await status_msg.edit_text(f"✅ تم فك الضغط وإرسال `{sent}` ملف.", reply_markup=build_keyboard(user_id))
-    except (RuntimeError, zipfile.BadZipFile, Exception) as error:
-        err_str = str(error)
-        if "password" in err_str.lower() or "bad password" in err_str.lower() or "Bad CRC-32" in err_str:
-            await status_msg.edit_text("❌ كلمة المرور غير صحيحة. أرسل كلمة المرور الصحيحة:")
+        output_path.unlink(missing_ok=True)
+        await status_msg.edit_text(
+            f"✅ اكتملت العملية!\n📁 الملفات داخل الأرشيف: `{len(extracted_files)}`\n"
+            "🗜️ الصيغة: `7z`\n🔓 الحماية: بدون كلمة مرور",
+            reply_markup=build_keyboard(user_id)
+        )
+        return True
+    except Exception as error:
+        err_str = str(error).lower()
+        password_error = any(token in err_str for token in (
+            "password", "bad password", "wrong password", "crc-32", "encrypted", "wrong pass"
+        ))
+        if password_error:
             users[user_id]["state"] = "waiting_archive_password"
+            # الاحتفاظ ببيانات الأرشيف يسمح بإعادة إدخال كلمة المرور دون رفعه مرة أخرى.
+            users[user_id]["pending_archive"] = {
+                "path": str(archive_path), "ext": ext, "name": archive_path.name
+            }
+            await status_msg.edit_text("❌ كلمة المرور غير صحيحة. أرسل كلمة المرور الصحيحة:")
         else:
-            await status_msg.edit_text(f"❌ خطأ فك الضغط:\n`{error}`", reply_markup=build_keyboard(user_id))
+            users[user_id]["state"] = None
+            await status_msg.edit_text(
+                f"❌ فشل فك الضغط أو إعادة الضغط:\n`{error}`",
+                reply_markup=build_keyboard(user_id)
+            )
+        return False
+    finally:
         shutil.rmtree(extract_dir, ignore_errors=True)
 
 @bot.on_callback_query(filters.regex("^unzip_file$"))
