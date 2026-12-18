@@ -1,0 +1,8 @@
+# Python 3.11.9
+Pyrogram==2.0.106
+TgCrypto==1.2.5
+Telethon==1.42.0
+python-dotenv==1.2.1
+py7zr==1.0.0
+rarfile==4.2
+# uvloop is optional and is not installed on Windows by default.
