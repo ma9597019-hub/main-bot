@@ -21,6 +21,13 @@ except ImportError:
     RARFILE_OK = False
 
 try:
+    import pyzipper
+    PYZIPPER_OK = True
+except ImportError:
+    pyzipper = None
+    PYZIPPER_OK = False
+
+try:
     import uvloop
     uvloop.install()
 except ImportError:
@@ -292,11 +299,32 @@ def clean_user_folder(user_id):
 
 TEXT_EXTS = {".txt", ".json", ".csv", ".html", ".xml", ".md", ".log", ".py"}
 
-def create_zip(files, zip_path):
+def create_zip(files, zip_path, password=None):
     used = set()
+    if password:
+        if not PYZIPPER_OK:
+            raise RuntimeError("لضغط ZIP بكلمة مرور ثبّت pyzipper: pip install pyzipper")
+        with pyzipper.AESZipFile(zip_path, "w", compression=pyzipper.ZIP_DEFLATED,
+                                 encryption=pyzipper.WZ_AES) as zip_file:
+            zip_file.setpassword(password.encode("utf-8"))
+            for file in files:
+                file_p = Path(file)
+                if not file_p.is_file():
+                    continue
+                arcname = file_p.name
+                i = 1
+                while arcname in used:
+                    arcname = f"{file_p.stem}_{i}{file_p.suffix}"
+                    i += 1
+                used.add(arcname)
+                zip_file.write(file_p, arcname=arcname)
+        return
+
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zip_file:
         for file in files:
             file_p = Path(file)
+            if not file_p.is_file():
+                continue
             arcname = file_p.name
             i = 1
             while arcname in used:
@@ -318,27 +346,30 @@ def create_7z(files, out_path, password=None):
             if fp.exists():
                 sz.write(fp, arcname=fp.name)
 
-def create_rar(files, out_path):
-    """ضغط الملفات بصيغة RAR عن طريق rar CLI"""
+def create_rar(files, out_path, password=None):
+    """إنشاء RAR عبر برنامج rar الرسمي إن كان مثبتاً."""
     import subprocess
     out_path = Path(out_path)
     rar_bin = shutil.which("rar") or shutil.which("rar5")
     if not rar_bin:
-        raise RuntimeError("برنامج rar غير مثبت على السيرفر. شغّل: apt install rar")
-    cmd = [rar_bin, "a", "-ep", str(out_path)] + [str(Path(f)) for f in files if Path(f).exists()]
+        raise RuntimeError("إنشاء RAR غير متاح: يلزم تثبيت برنامج rar الرسمي على السيرفر؛ unrar-free مخصص لفك الضغط فقط.")
+    cmd = [rar_bin, "a", "-ep"]
+    if password:
+        cmd.append(f"-hp{password}")
+    cmd += [str(out_path)] + [str(Path(f)) for f in files if Path(f).is_file()]
     result = subprocess.run(cmd, capture_output=True)
     if result.returncode not in (0, 1):  # 1 = warning قبول
         raise RuntimeError(f"rar فشل: {result.stderr.decode()[:200]}")
 
-async def create_archive(files, out_path, fmt):
-    """واجهة موحدة لإنشاء أرشيف بأي صيغة"""
+async def create_archive(files, out_path, fmt, password=None):
+    """واجهة موحدة لإنشاء أرشيف بأي صيغة مع كلمة مرور اختيارية."""
     fmt = fmt.lower().lstrip(".")
     if fmt == "zip":
-        await asyncio.to_thread(create_zip, files, out_path)
+        await asyncio.to_thread(create_zip, files, out_path, password)
     elif fmt == "7z":
-        await asyncio.to_thread(create_7z, files, out_path)
+        await asyncio.to_thread(create_7z, files, out_path, password)
     elif fmt == "rar":
-        await asyncio.to_thread(create_rar, files, out_path)
+        await asyncio.to_thread(create_rar, files, out_path, password)
     else:
         raise ValueError(f"صيغة غير مدعومة: {fmt}")
 
@@ -489,6 +520,7 @@ def build_keyboard(user_id):
             InlineKeyboardButton("✏️ تسمية",        callback_data="rename_zip"),
         ],
         [InlineKeyboardButton("📂 فك ضغط (ZIP / RAR / 7z)",    callback_data="unzip_help")],
+        [InlineKeyboardButton("📤 ضغط ملفات ترفعها للبوت (بدون سحب قنوات)", callback_data="direct_archive_start")],
 
         # ── قسم: الفيديو ────────────────────────────
         [InlineKeyboardButton("━━━━  🎬 الفيديو  ━━━━", callback_data="noop")],
@@ -517,6 +549,137 @@ def build_keyboard(user_id):
         ],
         [login_btn],
     ])
+
+# ── ضغط ملفات يرفعها المستخدم مباشرة (بدون تسجيل دخول أو سحب قنوات) ──
+DIRECT_ARCHIVE_MAX_FILES = 100
+
+@bot.on_callback_query(filters.regex(r"^direct_archive_start$"))
+async def direct_archive_start_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    user = users[user_id]
+    user["direct_archive_files"] = []
+    user["direct_archive_dir"] = str(TEMP_DIR / str(user_id) / "direct_archive")
+    Path(user["direct_archive_dir"]).mkdir(parents=True, exist_ok=True)
+    user["state"] = "waiting_direct_archive_files"
+    await callback_query.answer()
+    await callback_query.message.reply_text(
+        "📤 **ضغط ملفات مباشرة**\n\n"
+        "ارفع الملفات هنا واحدًا تلو الآخر. لا تحتاج إلى تسجيل حساب تيليجرام أو إرسال روابط قنوات.\n"
+        "بعد الانتهاء اضغط «إنهاء وإعداد الأرشيف».\n"
+        "الحد الأقصى: 100 ملف، وإجمالي 20 GB.\n"
+        "❌ للإلغاء: /cancel"
+    )
+
+@bot.on_callback_query(filters.regex(r"^direct_archive_add_more$"))
+async def direct_archive_add_more_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    users[user_id]["state"] = "waiting_direct_archive_files"
+    await callback_query.answer("ارفع الملف التالي الآن.")
+    await callback_query.message.reply_text("📤 أرسل الملف التالي، أو اضغط إنهاء من الرسالة السابقة.")
+
+@bot.on_callback_query(filters.regex(r"^direct_arc_finish$"))
+async def direct_archive_finish_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    user = users.get(user_id, {})
+    files = user.get("direct_archive_files", [])
+    files = [f for f in files if Path(f).is_file()]
+    if not files:
+        await callback_query.answer("ارفع ملفًا واحدًا على الأقل أولاً.", show_alert=True)
+        return
+    total = sum(Path(f).stat().st_size for f in files)
+    if total > MAX_ZIP_SIZE_BYTES:
+        await callback_query.answer("إجمالي الملفات أكبر من الحد المسموح 20 GB.", show_alert=True)
+        return
+    user["direct_archive_files"] = files
+    user["state"] = "waiting_direct_archive_format"
+    await callback_query.answer()
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("📦 ZIP", callback_data="direct_arc_fmt_zip"),
+        InlineKeyboardButton("📁 RAR", callback_data="direct_arc_fmt_rar"),
+        InlineKeyboardButton("🗜️ 7z", callback_data="direct_arc_fmt_7z"),
+    ], [InlineKeyboardButton("❌ إلغاء", callback_data="direct_arc_cancel")]])
+    await callback_query.message.reply_text(
+        f"✅ تم تجهيز {len(files)} ملف ({format_size(total)}).\nاختر صيغة الأرشيف:",
+        reply_markup=keyboard
+    )
+
+@bot.on_callback_query(filters.regex(r"^direct_arc_fmt_(zip|rar|7z)$"))
+async def direct_archive_format_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    user = users[user_id]
+    if not user.get("direct_archive_files"):
+        await callback_query.answer("انتهت قائمة الملفات؛ ابدأ من جديد.", show_alert=True)
+        return
+    user["direct_archive_fmt"] = callback_query.matches[0].group(1)
+    user["state"] = "waiting_direct_archive_name"
+    await callback_query.answer()
+    await callback_query.message.reply_text(
+        f"✏️ أرسل اسم الملف النهائي بدون الامتداد (.{user['direct_archive_fmt']})."
+    )
+
+@bot.on_callback_query(filters.regex(r"^direct_arc_password_set$"))
+async def direct_archive_password_set_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    users[user_id]["state"] = "waiting_direct_archive_password"
+    await callback_query.answer()
+    await callback_query.message.reply_text("🔐 أرسل كلمة المرور التي تريد وضعها على الأرشيف.")
+
+@bot.on_callback_query(filters.regex(r"^direct_arc_password_none$"))
+async def direct_archive_password_none_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    await callback_query.answer("سيتم إنشاء الأرشيف بدون كلمة مرور.")
+    await _build_direct_archive(client, callback_query.message, user_id, password=None)
+
+@bot.on_callback_query(filters.regex(r"^direct_arc_cancel$"))
+async def direct_archive_cancel_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    user = users.get(user_id, {})
+    folder = Path(user.get("direct_archive_dir", TEMP_DIR / str(user_id) / "direct_archive"))
+    if folder.exists():
+        shutil.rmtree(folder, ignore_errors=True)
+    user["direct_archive_files"] = []
+    user["direct_archive_dir"] = None
+    user["direct_archive_fmt"] = None
+    user["state"] = None
+    await callback_query.answer("تم إلغاء عملية الضغط.")
+    await callback_query.message.reply_text("تم الإلغاء.", reply_markup=build_keyboard(user_id))
+
+async def _build_direct_archive(client, ref_msg, user_id, password=None):
+    user = users[user_id]
+    files = [Path(f) for f in user.get("direct_archive_files", []) if Path(f).is_file()]
+    fmt = user.get("direct_archive_fmt")
+    name = user.get("direct_archive_name") or "archive"
+    if not files or fmt not in {"zip", "rar", "7z"}:
+        await ref_msg.reply_text("❌ بيانات الأرشيف غير مكتملة. ابدأ من القائمة من جديد.")
+        return
+    folder = Path(user["direct_archive_dir"])
+    out_path = folder / f"{name}.{fmt}"
+    status = await ref_msg.reply_text(f"🗜️ جاري إنشاء أرشيف {fmt.upper()}...")
+    user["state"] = None
+    try:
+        await create_archive([str(f) for f in files], out_path, fmt, password=password)
+        size = out_path.stat().st_size
+        await status.edit_text(f"⬆️ جاري إرسال `{out_path.name}` ({format_size(size)})...")
+        await client.send_document(
+            chat_id=user_id,
+            document=str(out_path),
+            file_name=out_path.name,
+            caption=f"✅ تم إنشاء أرشيف {fmt.upper()}." + ("\n🔐 الأرشيف محمي بكلمة مرور." if password else "")
+        )
+        await status.edit_text("✅ تم إنشاء الأرشيف وإرساله بنجاح.", reply_markup=build_keyboard(user_id))
+    except Exception as exc:
+        await status.edit_text(f"❌ تعذر إنشاء الأرشيف:\n`{str(exc)[:900]}`", reply_markup=build_keyboard(user_id))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        user["direct_archive_files"] = []
+        user["direct_archive_dir"] = None
+        user["direct_archive_fmt"] = None
+        user["direct_archive_name"] = None
+        user["state"] = None
 
 # ── اختيار صيغة الضغط (من الكيبورد الرئيسي) ─────────────
 @bot.on_callback_query(filters.regex("^pick_compress_fmt$"))
@@ -743,7 +906,7 @@ async def show_start_message(client, chat_id, first_name):
             f"👋 أهلاً {first_name}\n\n"
             "🚀 **بوت للسحب والضغط مع دعم القنوات الخاصة التي يملك حسابك صلاحية الوصول إليها**.\n\n"
             f"🔐 **حالة الحساب:** {status_text}\n\n"
-            "📁 أرسل روابط تلغرام، أو وجه رسالة من قناة خاصة، أو ملفات مباشرة.\n"
+            "📁 أرسل روابط تلغرام أو وجه رسالة من قناة خاصة. ولضغط ملفاتك مباشرة استخدم زر «ضغط ملفات ترفعها للبوت».\n"
             "📂 فك ضغط: ZIP • RAR • 7z (مع دعم كلمة المرور)\n"
             "🚀 السحب المتعدد: بدل ما تبعت رابط رابط، ابعت أول رابط وآخر رابط."
         ),
@@ -1007,6 +1170,10 @@ async def cancel_command(client, message):
     user_id = message.from_user.id
     ensure_user(user_id)
     users[user_id]["state"] = None
+    direct_dir = users[user_id].pop("direct_archive_dir", None)
+    if direct_dir:
+        shutil.rmtree(direct_dir, ignore_errors=True)
+    users[user_id]["direct_archive_files"] = []
     users[user_id].pop("thumb_data", None)
     cancelled = 0
     for task_id, event in list(active_tasks.items()):
@@ -1387,6 +1554,33 @@ async def handle_text(client, message):
         users[user_id].pop("pending_archive", None)
         status_msg = await message.reply_text("🔐 جاري فك الضغط بكلمة المرور...")
         await do_extract_and_send(client, user_id, archive_path, arch_info["ext"], status_msg, password=password)
+        return
+
+    if state == "waiting_direct_archive_name":
+        clean_name = "".join(c for c in text.strip() if c.isalnum() or c in (" ", "_", "-", ".")).strip(" .")
+        clean_name = Path(clean_name).stem[:80] if clean_name else "archive"
+        users[user_id]["direct_archive_name"] = clean_name
+        users[user_id]["state"] = "waiting_direct_archive_password_choice"
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("بدون كلمة مرور", callback_data="direct_arc_password_none")],
+            [InlineKeyboardButton("🔐 إضافة كلمة مرور", callback_data="direct_arc_password_set")],
+            [InlineKeyboardButton("❌ إلغاء", callback_data="direct_arc_cancel")]
+        ])
+        await message.reply_text(
+            f"✅ اسم الأرشيف: `{clean_name}.{users[user_id]['direct_archive_fmt']}`\n"
+            "هل تريد حماية الأرشيف بكلمة مرور؟",
+            reply_markup=keyboard
+        )
+        return
+
+    if state == "waiting_direct_archive_password":
+        if len(text) > 256:
+            await message.reply_text("⚠️ كلمة المرور طويلة جدًا. الحد الأقصى 256 حرفًا.")
+            return
+        if not text:
+            await message.reply_text("⚠️ أرسل كلمة مرور غير فارغة أو اضغط إلغاء.")
+            return
+        await _build_direct_archive(client, message, user_id, password=text)
         return
 
     if state == "waiting_for_name":
@@ -2439,7 +2633,7 @@ async def extract_archive(archive_path, extract_dir, ext, password=None):
     else:
         raise ValueError(f"صيغة غير مدعومة: {ext}")
 
-@bot.on_message(filters.document & filters.private)
+@bot.on_message(filters.document & filters.private, group=1)
 async def receive_archive_file(client, message):
     user_id = message.from_user.id
     if time.time() < users.get(user_id, {}).get("ignore_until", 0):
@@ -2447,8 +2641,9 @@ async def receive_archive_file(client, message):
     if user_id not in users:
         users[user_id] = {"files": [], "zip_name": "files", "state": None, "auth": {}, "mode": "zip"}
 
-    # إذا كان المستخدم في حالة انتظار باسورد الأرشيف، تجاهل المستند
-    if users[user_id].get("state") == "waiting_archive_password":
+    # هذه المستندات تمت معالجتها في handler الأرشفة المباشرة (group=0).
+    # لا تعالجها مرة ثانية كملفات فك ضغط.
+    if users[user_id].get("state") in {"waiting_archive_password", "waiting_direct_archive_files"}:
         return
 
     document = message.document
@@ -2887,6 +3082,53 @@ async def receive_video_unified(client, message):
     user_id = message.from_user.id
     ensure_user(user_id)
     state = users[user_id].get("state")
+
+    # ── جمع الملفات للأرشفة المباشرة، دون أي جلسة مستخدم أو سحب قنوات ──
+    if state == "waiting_direct_archive_files":
+        file_name = get_media_file_name(message, message.id)
+        safe_name = Path(file_name).name
+        folder = Path(users[user_id].get("direct_archive_dir") or (TEMP_DIR / str(user_id) / "direct_archive"))
+        folder.mkdir(parents=True, exist_ok=True)
+        existing = [Path(x) for x in users[user_id].get("direct_archive_files", [])]
+        if len(existing) >= DIRECT_ARCHIVE_MAX_FILES:
+            await message.reply_text(f"⚠️ وصلت للحد الأقصى ({DIRECT_ARCHIVE_MAX_FILES} ملف). اضغط إنهاء.")
+            return
+        stem, suffix = Path(safe_name).stem, Path(safe_name).suffix
+        dest = folder / safe_name
+        counter = 1
+        while dest.exists():
+            dest = folder / f"{stem}_{counter}{suffix}"
+            counter += 1
+        status = await message.reply_text(f"⬇️ جاري استلام `{dest.name}`...")
+        task_id = f"{user_id}_directarc_{int(time.time())}_{message.id}"
+        progress = Progress(status, task_id, title="استلام الملف ⬇️", file_name=dest.name)
+        try:
+            downloaded = await client.download_media(message=message, file_name=str(dest), progress=progress)
+            if not downloaded or not Path(downloaded).is_file():
+                raise RuntimeError("لم يكتمل تنزيل الملف.")
+            users[user_id].setdefault("direct_archive_files", []).append(str(downloaded))
+            total = sum(Path(x).stat().st_size for x in users[user_id]["direct_archive_files"] if Path(x).is_file())
+            if total > MAX_ZIP_SIZE_BYTES:
+                Path(downloaded).unlink(missing_ok=True)
+                users[user_id]["direct_archive_files"].remove(str(downloaded))
+                await status.edit_text("❌ تجاوزت الملفات حد 20 GB؛ تم رفض آخر ملف.")
+                return
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ إرسال ملف آخر", callback_data="direct_archive_add_more")],
+                [InlineKeyboardButton("✅ إنهاء وإعداد الأرشيف", callback_data="direct_arc_finish")],
+                [InlineKeyboardButton("❌ إلغاء", callback_data="direct_arc_cancel")]
+            ])
+            await status.edit_text(
+                f"✅ تم استلام `{dest.name}`\n"
+                f"📁 الملفات: {len(users[user_id]['direct_archive_files'])} | الحجم: {format_size(total)}",
+                reply_markup=keyboard
+            )
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            await status.edit_text(f"❌ فشل استلام الملف: `{str(exc)[:500]}`")
+        finally:
+            progress.cleanup()
+        return
 
     # ── تحويل ثم ضغط ملف فيديو/صوت ──
     if state == "waiting_convert_compress_file":
