@@ -293,53 +293,51 @@ def clean_user_folder(user_id):
 TEXT_EXTS = {".txt", ".json", ".csv", ".html", ".xml", ".md", ".log", ".py"}
 
 def create_zip(files, zip_path, password=None):
-    """إنشاء ZIP؛ التشفير AES يحتاج pyzipper."""
     used = set()
     if password:
         try:
             import pyzipper
         except ImportError:
-            raise RuntimeError("لإنشاء ZIP محمي ثبّت pyzipper في requirements.txt")
-        with pyzipper.AESZipFile(zip_path, "w", compression=pyzipper.ZIP_DEFLATED,
-                                 encryption=pyzipper.WZ_AES) as zf:
-            zf.setpassword(password.encode("utf-8"))
-            for file in files:
-                fp = Path(file)
-                arcname = fp.name
-                i = 1
-                while arcname in used:
-                    arcname = f"{fp.stem}_{i}{fp.suffix}"; i += 1
-                used.add(arcname); zf.write(fp, arcname)
-        return
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            raise RuntimeError("دعم كلمة مرور ZIP يحتاج تثبيت pyzipper.")
+        zip_file = pyzipper.AESZipFile(zip_path, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES)
+        zip_file.setpassword(password.encode("utf-8"))
+    else:
+        zip_file = zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED)
+    with zip_file:
         for file in files:
-            file_p = Path(file); arcname = file_p.name; i = 1
+            file_p = Path(file)
+            arcname = file_p.name
+            i = 1
             while arcname in used:
-                arcname = f"{file_p.stem}_{i}{file_p.suffix}"; i += 1
+                arcname = f"{file_p.stem}_{i}{file_p.suffix}"
+                i += 1
             used.add(arcname)
             comp = zipfile.ZIP_DEFLATED if file_p.suffix.lower() in TEXT_EXTS else zipfile.ZIP_STORED
-            zf.write(file_p, arcname=arcname, compress_type=comp)
+            zip_file.write(file_p, arcname=arcname, compress_type=comp)
 
 def create_7z(files, out_path, password=None):
+    """ضغط الملفات بصيغة 7z"""
     if not PY7ZR_OK:
-        raise RuntimeError("مكتبة py7zr غير مثبتة. أضف py7zr إلى requirements.txt")
-    kw = {"password": password, "header_encryption": True} if password else {}
-    with py7zr.SevenZipFile(Path(out_path), mode="w", **kw) as sz:
+        raise RuntimeError("مكتبة py7zr غير مثبتة. شغّل: pip install py7zr")
+    out_path = Path(out_path)
+    kw = {"password": password} if password else {}
+    with py7zr.SevenZipFile(out_path, mode="w", **kw) as sz:
         for file in files:
             fp = Path(file)
-            if fp.exists(): sz.write(fp, arcname=fp.name)
+            if fp.exists():
+                sz.write(fp, arcname=fp.name)
 
-def create_rar(files, out_path, password=None):
+def create_rar(files, out_path):
+    """ضغط الملفات بصيغة RAR عن طريق rar CLI"""
     import subprocess
+    out_path = Path(out_path)
     rar_bin = shutil.which("rar") or shutil.which("rar5")
     if not rar_bin:
-        raise RuntimeError("إنشاء RAR يحتاج تثبيت برنامج rar على السيرفر؛ اختر ZIP أو 7z.")
-    cmd = [rar_bin, "a", "-ep"]
-    if password: cmd.append(f"-p{password}")
-    cmd += [str(out_path)] + [str(Path(f)) for f in files if Path(f).exists()]
+        raise RuntimeError("برنامج rar غير مثبت على السيرفر. شغّل: apt install rar")
+    cmd = [rar_bin, "a", "-ep", str(out_path)] + [str(Path(f)) for f in files if Path(f).exists()]
     result = subprocess.run(cmd, capture_output=True)
-    if result.returncode not in (0, 1):
-        raise RuntimeError(f"rar فشل: {result.stderr.decode(errors='ignore')[:200]}")
+    if result.returncode not in (0, 1):  # 1 = warning قبول
+        raise RuntimeError(f"rar فشل: {result.stderr.decode()[:200]}")
 
 async def create_archive(files, out_path, fmt, password=None):
     """واجهة موحدة لإنشاء أرشيف بأي صيغة"""
@@ -349,7 +347,9 @@ async def create_archive(files, out_path, fmt, password=None):
     elif fmt == "7z":
         await asyncio.to_thread(create_7z, files, out_path, password)
     elif fmt == "rar":
-        await asyncio.to_thread(create_rar, files, out_path, password)
+        if password:
+            raise RuntimeError("إضافة كلمة مرور إلى RAR غير مفعّلة على هذا السيرفر؛ اختر ZIP أو 7z.")
+        await asyncio.to_thread(create_rar, files, out_path)
     else:
         raise ValueError(f"صيغة غير مدعومة: {fmt}")
 
@@ -500,7 +500,6 @@ def build_keyboard(user_id):
             InlineKeyboardButton("✏️ تسمية",        callback_data="rename_zip"),
         ],
         [InlineKeyboardButton("📂 فك ضغط (ZIP / RAR / 7z)",    callback_data="unzip_help")],
-        [InlineKeyboardButton("🔓 فك حماية أرشيف وإعادة ضغطه بدون باسورد", callback_data="unlock_archive_start")],
 
         # ── قسم: الفيديو ────────────────────────────
         [InlineKeyboardButton("━━━━  🎬 الفيديو  ━━━━", callback_data="noop")],
@@ -1051,38 +1050,7 @@ async def unzip_help_callback(client, callback_query):
         "أرسل أي ملف مضغوط هنا، وبعد اكتمال التحميل:\n"
         "• **بدون باسورد:** يظهر لك زر 📂 فك الضغط مباشرة.\n"
         "• **بباسورد:** يطلب منك كلمة المرور تلقائياً، أرسلها وسيفك الضغط.\n\n"
-        "🔑 يدعم أرشيفات مشفرة بكلمة مرور.\n\n"
-        "🔓 لإزالة كلمة المرور وإعادة إرسال الأرشيف بدون حماية، استخدم زر «فك حماية أرشيف» من القائمة الرئيسية."
-    )
-
-@bot.on_callback_query(filters.regex("^unlock_archive_start$"))
-async def unlock_archive_start_callback(client, callback_query):
-    user_id = callback_query.from_user.id
-    ensure_user(user_id)
-    users[user_id]["state"] = "waiting_unlock_archive"
-    users[user_id].pop("pending_archive", None)
-    await callback_query.answer()
-    await callback_query.message.reply_text(
-        "🔓 **فك حماية الأرشيف**\n\n"
-        "أرسل ملف ZIP أو 7z أو RAR المحمي بكلمة مرور.\n"
-        "سأطلب كلمة المرور، ثم تختار صيغة ZIP أو 7z أو RAR، وبعدها يمكنك إضافة كلمة مرور جديدة أو تخطيها.\n\n"
-        "للأرشيف غير المحمي أرسل `/skip` بدل كلمة المرور."
-    )
-
-@bot.on_callback_query(filters.regex(r"^unlock_fmt_(zip|7z|rar)$"))
-async def unlock_output_format_callback(client, callback_query):
-    user_id = callback_query.from_user.id
-    ensure_user(user_id)
-    work = users[user_id].get("unlock_work")
-    if not work:
-        await callback_query.answer("انتهت العملية؛ ارفع الملف من جديد.", show_alert=True); return
-    fmt = callback_query.matches[0].group(1)
-    work["fmt"] = fmt
-    users[user_id]["state"] = "waiting_unlock_output_password"
-    await callback_query.answer(f"تم اختيار {fmt.upper()}")
-    await callback_query.message.reply_text(
-        f"🔐 اختر كلمة مرور للملف الجديد بصيغة {fmt.upper()}.\n\n"
-        "أرسل كلمة المرور التي تريدها، أو أرسل /skip لإنشاء الملف بدون كلمة مرور."
+        "🔑 يدعم أرشيفات مشفرة بكلمة مرور لجميع الصيغ."
     )
 
 @bot.on_callback_query(filters.regex("^multi_execute_help$"))
@@ -1413,65 +1381,6 @@ async def handle_text(client, message):
             await status_msg.edit_text(f"❌ خطأ: `{e}`\n\nاضغط تسجيل الدخول وحاول من جديد.")
         return
 
-    if state == "waiting_unlock_archive_password":
-        password = "" if text.lower() == "/skip" else text
-        arch_info = users[user_id].get("pending_archive")
-        if not arch_info:
-            users[user_id]["state"] = None
-            await message.reply_text("⚠️ مفيش ملف أرشيف معلّق. ابدأ من القائمة وارفع الملف من جديد.", reply_markup=build_keyboard(user_id)); return
-        archive_path = Path(arch_info["path"])
-        if not archive_path.exists():
-            users[user_id]["state"] = None; users[user_id].pop("pending_archive", None)
-            await message.reply_text("❌ الملف المؤقت مش موجود. ارفع الملف مرة تانية.", reply_markup=build_keyboard(user_id)); return
-        extract_dir = archive_path.parent / f"unlock_{user_id}_{int(time.time())}"
-        status_msg = await message.reply_text("🔐 جاري فك الأرشيف والتحقق من كلمة المرور...")
-        try:
-            await extract_archive(archive_path, extract_dir, arch_info["ext"], password=password or None)
-            extracted_files = [x for x in extract_dir.rglob("*") if x.is_file()]
-            if not extracted_files: raise RuntimeError("الأرشيف فارغ أو لم يتم استخراج أي ملفات.")
-            users[user_id]["unlock_work"] = {"extract_dir": str(extract_dir), "source": str(archive_path), "name": Path(arch_info.get("name", "archive")).stem}
-            users[user_id]["state"] = "waiting_unlock_output_format"
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("📦 ZIP", callback_data="unlock_fmt_zip"), InlineKeyboardButton("🗜️ 7z", callback_data="unlock_fmt_7z"), InlineKeyboardButton("📁 RAR", callback_data="unlock_fmt_rar")]])
-            await status_msg.edit_text("✅ تم فك الأرشيف. اختار صيغة الملف الجديد:", reply_markup=kb)
-        except Exception as e:
-            err = str(e)
-            if any(x in err.lower() for x in ("password", "wrong password", "bad password", "crc", "encrypted")):
-                users[user_id]["state"] = "waiting_unlock_archive_password"
-                await status_msg.edit_text("❌ كلمة المرور غير صحيحة أو الأرشيف مشفر بطريقة غير مدعومة. ابعت كلمة المرور الصحيحة مرة تانية.")
-            else:
-                users[user_id]["state"] = "waiting_unlock_archive_password"
-                await status_msg.edit_text(
-                    f"❌ تعذر فك الأرشيف: `{err[:500]}`\n\n"
-                    "احتفظت بالملف المرفوع. تأكد من تثبيت p7zip-full ثم أعد المحاولة بإرسال كلمة المرور مرة أخرى، أو أرسل /cancel للإلغاء.",
-                    reply_markup=build_keyboard(user_id)
-                )
-                shutil.rmtree(extract_dir, ignore_errors=True)
-        return
-
-    if state == "waiting_unlock_output_password":
-        password = None if text.lower() == "/skip" else text
-        work = users[user_id].get("unlock_work")
-        if not work:
-            users[user_id]["state"] = None
-            await message.reply_text("⚠️ انتهت بيانات العملية. ارفع الأرشيف مرة أخرى.", reply_markup=build_keyboard(user_id)); return
-        fmt = work.get("fmt", "7z")
-        extract_dir = Path(work["extract_dir"])
-        files = [x for x in extract_dir.rglob("*") if x.is_file()]
-        output = extract_dir.parent / f"{work.get('name','archive')}_unlocked.{fmt}"
-        status = await message.reply_text("🗜️ جاري إنشاء الأرشيف الجديد...")
-        try:
-            await create_archive(files, output, fmt, password=password)
-            await client.send_document(user_id, str(output), file_name=output.name,
-                caption=f"✅ تم فك الأرشيف وإعادة ضغطه بصيغة {fmt.upper()}" + (" مع كلمة مرور جديدة." if password else " بدون كلمة مرور."))
-            await status.edit_text("🎉 تمت العملية بنجاح.", reply_markup=build_keyboard(user_id))
-        except Exception as e:
-            await status.edit_text(f"❌ تعذر إنشاء الأرشيف: `{str(e)[:600]}`", reply_markup=build_keyboard(user_id))
-        finally:
-            shutil.rmtree(extract_dir, ignore_errors=True); output.unlink(missing_ok=True)
-            src = Path(work.get("source", "")); src.unlink(missing_ok=True)
-            users[user_id].pop("unlock_work", None); users[user_id].pop("pending_archive", None); users[user_id]["state"] = None
-        return
-
     if state == "waiting_archive_password":
         password = text.strip()
         arch_info = users[user_id].get("pending_archive")
@@ -1497,6 +1406,35 @@ async def handle_text(client, message):
         users[user_id]["zip_name"] = clean_name
         users[user_id]["state"] = None
         await message.reply_text(f"✅ تم تغيير الاسم إلى: `{clean_name}.zip`", reply_markup=build_keyboard(user_id))
+        return
+
+    if state == "waiting_repack_name":
+        data = users[user_id].get("pending_repack")
+        if not data:
+            users[user_id]["state"] = None
+            await message.reply_text("⚠️ لا توجد عملية إعادة ضغط معلقة.")
+            return
+        clean = "".join(ch for ch in text.strip() if ch.isalnum() or ch in " _-").strip(" .")
+        if not clean:
+            await message.reply_text("⚠️ الاسم غير صالح. أرسل اسماً آخر بدون امتداد.")
+            return
+        data["name"] = clean[:100]
+        users[user_id]["state"] = None
+        await message.reply_text(f"✅ تم ضبط الاسم الجديد: `{clean}`")
+        return
+
+    if state == "waiting_repack_password":
+        data = users[user_id].get("pending_repack")
+        if not data:
+            users[user_id]["state"] = None
+            await message.reply_text("⚠️ لا توجد عملية إعادة ضغط معلقة.")
+            return
+        if data.get("fmt") == "rar":
+            await message.reply_text("⚠️ كلمة المرور مدعومة حالياً مع ZIP و7z فقط. اختر ZIP أو 7z أولاً.")
+            return
+        data["password"] = text
+        users[user_id]["state"] = None
+        await message.reply_text("🔐 تم تعيين كلمة المرور. اضغط زر إنشاء وإرسال الأرشيف.")
         return
 
     if state == "waiting_multi":
@@ -2506,72 +2444,38 @@ def archive_needs_password(archive_path, ext):
     return False
 
 async def extract_archive(archive_path, extract_dir, ext, password=None):
-    """فك الأرشيف مع استخدام 7z CLI كبديل لطرق الضغط غير المدعومة بالمكتبات."""
-    import subprocess
-
+    """فك ضغط أي أرشيف مدعوم"""
     extract_dir = Path(extract_dir)
     extract_dir.mkdir(parents=True, exist_ok=True)
     archive_path = Path(archive_path)
-
-    def _extract_with_7z_cli():
-        seven_zip = shutil.which("7z") or shutil.which("7zz")
-        if not seven_zip:
-            raise RuntimeError("أداة 7z غير مثبتة على السيرفر. تأكد من تثبيت p7zip-full في Dockerfile.")
-        cmd = [seven_zip, "x", "-y", f"-o{extract_dir}"]
-        if password:
-            cmd.append(f"-p{password}")
-        else:
-            cmd.append("-p-")
-        cmd.append(str(archive_path))
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-        if result.returncode != 0:
-            details = (result.stderr or result.stdout or "").strip()
-            if any(k in details.lower() for k in ("wrong password", "password is incorrect", "can not open encrypted archive")):
-                raise RuntimeError("كلمة المرور غير صحيحة أو الأرشيف محمي.")
-            raise RuntimeError(f"فشل 7z في فك الأرشيف: {details[-900:] or 'خطأ غير معروف'}")
+    pwd = password.encode() if password else None
 
     if ext == ".zip":
-        def _do_zip():
-            try:
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    pwd = password.encode() if password else None
+        def _do():
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                if pwd:
                     zf.extractall(extract_dir, pwd=pwd)
-            except (NotImplementedError, RuntimeError) as exc:
-                # ZIP قد يستخدم Zstandard أو طرق ضغط حديثة لا تدعمها مكتبة zipfile.
-                if "compression" not in str(exc).lower() and not isinstance(exc, NotImplementedError):
-                    raise
-                _extract_with_7z_cli()
-        await asyncio.to_thread(_do_zip)
+                else:
+                    zf.extractall(extract_dir)
+        await asyncio.to_thread(_do)
 
     elif ext == ".7z":
-        def _do_7z():
-            try:
-                if not PY7ZR_OK:
-                    raise NotImplementedError("py7zr unavailable")
-                with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
-                    sz.extractall(extract_dir)
-            except (NotImplementedError, Exception) as exc:
-                # بعض خوارزميات 7z لا تدعمها نسخة py7zr؛ جرّب برنامج 7z الموجود في Docker.
-                if isinstance(exc, Exception) and not isinstance(exc, NotImplementedError):
-                    msg = str(exc).lower()
-                    if not any(k in msg for k in ("compression method", "not supported", "unsupported", "codec", "crc", "password", "encrypted")):
-                        raise
-                _extract_with_7z_cli()
-        await asyncio.to_thread(_do_7z)
+        if not PY7ZR_OK:
+            raise RuntimeError("مكتبة py7zr غير مثبتة. شغّل: pip install py7zr")
+        def _do():
+            with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
+                sz.extractall(extract_dir)
+        await asyncio.to_thread(_do)
 
     elif ext == ".rar":
-        def _do_rar():
-            try:
-                if not RARFILE_OK:
-                    raise NotImplementedError("rarfile unavailable")
-                with rarfile.RarFile(archive_path) as rf:
-                    if password:
-                        rf.setpassword(password)
-                    rf.extractall(extract_dir)
-            except Exception:
-                # 7z CLI يمكنه فك كثير من إصدارات RAR حتى عند تعذر backend الخاص بـ rarfile.
-                _extract_with_7z_cli()
-        await asyncio.to_thread(_do_rar)
+        if not RARFILE_OK:
+            raise RuntimeError("مكتبة rarfile غير مثبتة. شغّل: pip install rarfile")
+        def _do():
+            with rarfile.RarFile(archive_path) as rf:
+                if password:
+                    rf.setpassword(password)
+                rf.extractall(extract_dir)
+        await asyncio.to_thread(_do)
     else:
         raise ValueError(f"صيغة غير مدعومة: {ext}")
 
@@ -2583,9 +2487,8 @@ async def receive_archive_file(client, message):
     if user_id not in users:
         users[user_id] = {"files": [], "zip_name": "files", "state": None, "auth": {}, "mode": "zip"}
 
-    # لا تستبدل الأرشيف الحالي أثناء انتظار كلمة المرور.
-    if users[user_id].get("state") in {"waiting_archive_password", "waiting_unlock_archive_password"}:
-        await message.reply_text("⏳ أرسل كلمة المرور أولاً أو ألغِ العملية قبل رفع ملف آخر.")
+    # إذا كان المستخدم في حالة انتظار باسورد الأرشيف، تجاهل المستند
+    if users[user_id].get("state") == "waiting_archive_password":
         return
 
     document = message.document
@@ -2607,15 +2510,6 @@ async def receive_archive_file(client, message):
         progress_dl.cleanup()
 
         users[user_id]["pending_archive"] = {"path": str(archive_path), "ext": ext, "name": file_name}
-
-        if users[user_id].get("state") == "waiting_unlock_archive":
-            users[user_id]["state"] = "waiting_unlock_archive_password"
-            await status_msg.edit_text(
-                f"✅ تم استلام الملف: `{file_name}`\n\n"
-                "🔑 ابعت كلمة المرور، أو ابعت `/skip` لو الملف من غير باسورد.\n"
-                "هيوصلك أرشيف 7z جديد بدون كلمة مرور."
-            )
-            return
 
         # تحقق هل يحتاج باسورد
         needs_pwd = await asyncio.to_thread(archive_needs_password, archive_path, ext)
@@ -2641,41 +2535,123 @@ async def receive_archive_file(client, message):
         await status_msg.edit_text(f"❌ فشل تحميل الملف:\n`{error}`")
 
 async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, password=None):
-    """فك الضغط وأرسل الملفات — مشترك بين الـ callback والـ text handler"""
+    """يفك الأرشيف ثم يتيح إعادة ضغطه مع الاحتفاظ بالاسم الأصلي افتراضياً."""
     archive_path = Path(archive_path)
-    extract_dir = archive_path.parent / "extracted"
-    ext_label = ext.upper().lstrip(".")
+    extract_dir = archive_path.parent / f"repack_{user_id}"
     try:
-        await status_msg.edit_text(f"⏳ جاري فك ضغط {ext_label}...")
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        await status_msg.edit_text(f"⏳ جاري فك ضغط {ext.upper().lstrip('.')}...")
         await extract_archive(archive_path, extract_dir, ext, password=password)
         extracted_files = [p for p in extract_dir.rglob("*") if p.is_file()]
         if not extracted_files:
-            await status_msg.edit_text("⚠️ الأرشيف فارغ أو فشل استخراج الملفات.", reply_markup=build_keyboard(user_id))
+            await status_msg.edit_text("⚠️ الأرشيف فارغ أو لم يتم استخراج ملفات.", reply_markup=build_keyboard(user_id))
             return
-        await status_msg.edit_text(f"📤 جاري إرسال `{len(extracted_files)}` ملف...")
-        sent = 0
-        for file_path in extracted_files:
-            try:
-                await client.send_document(
-                    chat_id=user_id,
-                    document=str(file_path),
-                    file_name=file_path.name,
-                    caption=f"📄 `{file_path.name}`"
-                )
-                sent += 1
-            except Exception:
-                pass
-        shutil.rmtree(extract_dir, ignore_errors=True)
-        archive_path.unlink(missing_ok=True)
-        await status_msg.edit_text(f"✅ تم فك الضغط وإرسال `{sent}` ملف.", reply_markup=build_keyboard(user_id))
-    except (RuntimeError, zipfile.BadZipFile, Exception) as error:
+        users[user_id]["pending_repack"] = {
+            "dir": str(extract_dir),
+            "name": archive_path.stem,
+            "files": [str(p) for p in extracted_files],
+            "fmt": "zip",
+            "password": None,
+            "source": str(archive_path),
+        }
+        users[user_id]["state"] = None
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📦 ZIP", callback_data="repack_fmt_zip"),
+             InlineKeyboardButton("🗜️ 7z", callback_data="repack_fmt_7z"),
+             InlineKeyboardButton("📁 RAR", callback_data="repack_fmt_rar")],
+            [InlineKeyboardButton("✏️ إعادة تسمية الملف", callback_data="repack_rename")],
+            [InlineKeyboardButton("🔐 إضافة كلمة مرور", callback_data="repack_password"),
+             InlineKeyboardButton("⏭️ بدون كلمة مرور", callback_data="repack_no_password")],
+            [InlineKeyboardButton("✅ إنشاء وإرسال الأرشيف", callback_data="repack_execute")],
+            [InlineKeyboardButton("❌ إلغاء", callback_data="repack_cancel")],
+        ])
+        await status_msg.edit_text(
+            f"✅ تم فك الضغط بنجاح ({len(extracted_files)} ملف).\n\n"
+            f"📁 الاسم الافتراضي: `{archive_path.stem}`\n"
+            "اختر صيغة الأرشيف الجديد. الاسم سيظل كما هو إلا إذا اخترت إعادة التسمية، ويمكنك إضافة كلمة مرور اختيارياً.",
+            reply_markup=keyboard
+        )
+    except Exception as error:
         err_str = str(error)
-        if "password" in err_str.lower() or "bad password" in err_str.lower() or "Bad CRC-32" in err_str:
-            await status_msg.edit_text("❌ كلمة المرور غير صحيحة. أرسل كلمة المرور الصحيحة:")
+        if any(x in err_str.lower() for x in ("password", "bad password", "crc-32", "encrypted")):
+            await status_msg.edit_text("❌ كلمة المرور غير صحيحة أو الأرشيف مشفر. أرسل كلمة المرور الصحيحة:")
             users[user_id]["state"] = "waiting_archive_password"
+            users[user_id]["pending_archive"] = {"path": str(archive_path), "ext": ext, "name": archive_path.name}
         else:
             await status_msg.edit_text(f"❌ خطأ فك الضغط:\n`{error}`", reply_markup=build_keyboard(user_id))
         shutil.rmtree(extract_dir, ignore_errors=True)
+
+@bot.on_callback_query(filters.regex(r"^repack_fmt_(zip|7z|rar)$"))
+async def repack_format_callback(client, callback_query):
+    user = users.get(callback_query.from_user.id, {})
+    data = user.get("pending_repack")
+    if not data:
+        await callback_query.answer("لا توجد ملفات جاهزة لإعادة الضغط.", show_alert=True); return
+    data["fmt"] = callback_query.matches[0].group(1)
+    await callback_query.answer(f"تم اختيار {data['fmt'].upper()}")
+
+@bot.on_callback_query(filters.regex(r"^repack_rename$"))
+async def repack_rename_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    if not users.get(user_id, {}).get("pending_repack"):
+        await callback_query.answer("لا توجد عملية معلقة.", show_alert=True); return
+    users[user_id]["state"] = "waiting_repack_name"
+    await callback_query.answer()
+    await callback_query.message.reply_text("✏️ أرسل الاسم الجديد بدون امتداد. لو مش عايز تغيّر الاسم اضغط إلغاء العملية أو اكتب /cancel.")
+
+@bot.on_callback_query(filters.regex(r"^repack_password$"))
+async def repack_password_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    if not users.get(user_id, {}).get("pending_repack"):
+        await callback_query.answer("لا توجد عملية معلقة.", show_alert=True); return
+    users[user_id]["state"] = "waiting_repack_password"
+    await callback_query.answer()
+    await callback_query.message.reply_text("🔐 أرسل كلمة المرور الجديدة للأرشيف. لا ترسلها إذا أردت الإلغاء واختيار بدون كلمة مرور.")
+
+@bot.on_callback_query(filters.regex(r"^repack_no_password$"))
+async def repack_no_password_callback(client, callback_query):
+    data = users.get(callback_query.from_user.id, {}).get("pending_repack")
+    if data is not None:
+        data["password"] = None
+    await callback_query.answer("سيتم إنشاء الأرشيف بدون كلمة مرور.")
+
+@bot.on_callback_query(filters.regex(r"^repack_execute$"))
+async def repack_execute_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    data = users.get(user_id, {}).get("pending_repack")
+    if not data:
+        await callback_query.answer("لا توجد ملفات جاهزة.", show_alert=True); return
+    await callback_query.answer()
+    fmt = data.get("fmt", "zip")
+    name = data.get("name") or "archive"
+    password = data.get("password")
+    if fmt == "rar" and password:
+        await callback_query.message.reply_text("⚠️ كلمة المرور غير متاحة لإنشاء RAR هنا. اختر ZIP أو 7z أو أزل كلمة المرور.")
+        return
+    out_path = Path(data["dir"]).parent / f"{name}.{fmt}"
+    status = await callback_query.message.reply_text("🗜️ جاري إنشاء الأرشيف الجديد...")
+    try:
+        await create_archive(data["files"], out_path, fmt, password=password)
+        await client.send_document(user_id, str(out_path), file_name=out_path.name, caption=f"✅ تم فك الضغط وإعادة الضغط بصيغة {fmt.upper()}\n📦 {out_path.name}")
+        shutil.rmtree(data["dir"], ignore_errors=True)
+        Path(data.get("source", "")).unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+        users[user_id].pop("pending_repack", None)
+        users[user_id]["state"] = None
+        await status.edit_text("✅ تم إنشاء الأرشيف وإرساله بالاسم المطلوب.", reply_markup=build_keyboard(user_id))
+    except Exception as error:
+        await status.edit_text(f"❌ فشل إنشاء الأرشيف: `{error}`\nيمكنك اختيار صيغة أخرى والمحاولة.")
+
+@bot.on_callback_query(filters.regex(r"^repack_cancel$"))
+async def repack_cancel_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    data = users.get(user_id, {}).pop("pending_repack", None)
+    users.get(user_id, {})["state"] = None
+    if data:
+        shutil.rmtree(data.get("dir", ""), ignore_errors=True)
+        Path(data.get("source", "")).unlink(missing_ok=True)
+    await callback_query.answer("تم إلغاء العملية.")
+    await callback_query.message.reply_text("تم إلغاء إعادة الضغط.", reply_markup=build_keyboard(user_id))
 
 @bot.on_callback_query(filters.regex("^unzip_file$"))
 async def unzip_file_callback(client, callback_query):
