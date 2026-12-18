@@ -78,10 +78,18 @@ bot = Client(
     sleep_threshold=30
 )
 
-TEMP_DIR = Path("temp").resolve()
-SESSIONS_DIR = Path("user_sessions").resolve()
+# Railway: mount a persistent Volume at /data and set DATA_DIR=/data.
+# Temporary download/processing files remain in the container's temporary storage.
+DATA_DIR = Path(os.getenv("DATA_DIR", str(Path(__file__).resolve().parent / "data"))).resolve()
+TEMP_DIR = Path(os.getenv("TEMP_DIR", "/tmp/telegram_bot_temp")).resolve()
+SESSIONS_DIR = DATA_DIR / "user_sessions"
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+
+# New user-account logins are paused by default while Telegram account freezes
+# are investigated. Existing authorized sessions continue to work, including
+# access to private channels the account is already allowed to view.
+ALLOW_NEW_USER_LOGINS = os.getenv("ALLOW_NEW_USER_LOGINS", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 users = {}
 user_clients = {}
@@ -486,6 +494,7 @@ def build_keyboard(user_id):
         [InlineKeyboardButton("━━━━  🎬 الفيديو  ━━━━", callback_data="noop")],
 
         [InlineKeyboardButton("🎬 ضغط حجم فيديو",          callback_data="compress_video_btn")],
+        [InlineKeyboardButton("🔄 تحويل ثم ضغط ملف", callback_data="convert_compress_btn")],
         [
             InlineKeyboardButton("🖼️ إضافة غلاف للفيديو",  callback_data="addthumb_btn"),
             InlineKeyboardButton("🗑️ إزالة غلاف الفيديو",  callback_data="removethumb_btn"),
@@ -780,6 +789,13 @@ async def clear_command(client, message):
 async def login_command(client, message):
     user_id = message.from_user.id
     ensure_user(user_id)
+    if not ALLOW_NEW_USER_LOGINS:
+        await message.reply_text(
+            "🔒 تسجيل الحسابات الجديدة متوقف مؤقتًا لحماية الحسابات أثناء مراجعة مشكلة تجميد تيليجرام.\n\n"
+            "الجلسات المحفوظة مسبقًا تظل متاحة، بما فيها الوصول إلى القنوات الخاصة التي يملك الحساب صلاحية دخولها.\n"
+            "لا ترسل كود التحقق أو كلمة مرور تيليجرام داخل البوت."
+        )
+        return
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("📱 QR Code (الأسهل)", callback_data="login_qr")],
         [InlineKeyboardButton("📞 رقم الهاتف", callback_data="login_phone")],
@@ -795,6 +811,9 @@ async def login_command(client, message):
 async def login_phone_callback(client, callback_query):
     user_id = callback_query.from_user.id
     ensure_user(user_id)
+    if not ALLOW_NEW_USER_LOGINS:
+        await callback_query.answer("تسجيل الدخول الجديد متوقف مؤقتًا للحماية.", show_alert=True)
+        return
     users[user_id]["state"] = "waiting_phone"
     await callback_query.answer()
     await callback_query.message.reply_text("📱 **أرسل رقم هاتفك مع رمز الدولة** (مثال: `+201000000000`):")
@@ -803,6 +822,9 @@ async def login_phone_callback(client, callback_query):
 async def login_qr_callback(client, callback_query):
     user_id = callback_query.from_user.id
     ensure_user(user_id)
+    if not ALLOW_NEW_USER_LOGINS:
+        await callback_query.answer("تسجيل الدخول الجديد متوقف مؤقتًا للحماية.", show_alert=True)
+        return
     await callback_query.answer()
     status_msg = await callback_query.message.reply_text("⏳ جاري إنشاء QR Code...")
 
@@ -2860,11 +2882,26 @@ async def removethumb_command(client, message):
     )
 
 # ── استقبال الفيديو: handler موحد (ضغط الفيديو + thumb + أرشيف) ──
-@bot.on_message((filters.video | filters.document) & filters.private)
+@bot.on_message((filters.video | filters.audio | filters.document) & filters.private)
 async def receive_video_unified(client, message):
     user_id = message.from_user.id
     ensure_user(user_id)
     state = users[user_id].get("state")
+
+    # ── تحويل ثم ضغط ملف فيديو/صوت ──
+    if state == "waiting_convert_compress_file":
+        mime = (getattr(getattr(message, "document", None), "mime_type", None) or "")
+        is_video = bool(message.video) or mime.startswith("video/")
+        is_audio = bool(message.audio) or mime.startswith("audio/")
+        if not (is_video or is_audio):
+            await message.reply_text("⚠️ أرسل ملف فيديو أو صوت فقط.")
+            return
+        fname = get_media_file_name(message, message.id)
+        users[user_id]["convert_compress_data"] = {"message": message, "file_name": fname}
+        users[user_id]["state"] = "waiting_convert_compress_format"
+        formats = ([InlineKeyboardButton("MP4", callback_data="ccfmt_mp4"), InlineKeyboardButton("MKV", callback_data="ccfmt_mkv"), InlineKeyboardButton("WEBM", callback_data="ccfmt_webm")] if is_video else [InlineKeyboardButton("MP3", callback_data="ccfmt_mp3"), InlineKeyboardButton("AAC", callback_data="ccfmt_aac"), InlineKeyboardButton("WAV", callback_data="ccfmt_wav")])
+        await message.reply_text("اختر صيغة الإخراج:", reply_markup=InlineKeyboardMarkup([formats, [InlineKeyboardButton("❌ إلغاء", callback_data="ccfmt_cancel")]]))
+        return
 
     # ── انتظار فيديو لضغط الحجم ──
     if state == "waiting_compress_video":
@@ -3241,6 +3278,88 @@ async def compress_video_ffmpeg(
         return False, str(e)
 
 
+# ── تحويل ثم ضغط الملفات (فيديو/صوت) ─────────────────────
+@bot.on_message(filters.command("convertcompress") & filters.private)
+async def convert_compress_command(client, message):
+    user_id = message.from_user.id
+    ensure_user(user_id)
+    users[user_id]["state"] = "waiting_convert_compress_file"
+    await message.reply_text(
+        "🔄 **تحويل ثم ضغط ملف**\n\n"
+        "أرسل ملف فيديو أو صوت (أو مستند يحتوي عليه).\n"
+        "بعد استلامه اختر الصيغة المطلوبة، وسيتم التحويل مع ضغط مناسب تلقائيًا.\n\n"
+        "🎬 فيديو: MP4 / MKV / WEBM\n🎵 صوت: MP3 / AAC / WAV\n"
+        "❌ للإلغاء: /cancel"
+    )
+
+@bot.on_callback_query(filters.regex("^convert_compress_btn$"))
+async def convert_compress_btn_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    users[user_id]["state"] = "waiting_convert_compress_file"
+    await callback_query.answer()
+    await callback_query.message.reply_text(
+        "🔄 **تحويل ثم ضغط ملف**\n\nأرسل ملف فيديو أو صوت، وبعد استلامه اختر الصيغة المطلوبة.\n"
+        "🎬 فيديو: MP4 / MKV / WEBM\n🎵 صوت: MP3 / AAC / WAV\n\n❌ للإلغاء: /cancel"
+    )
+
+@bot.on_callback_query(filters.regex("^ccfmt_cancel$"))
+async def convert_compress_cancel_callback(client, callback_query):
+    users.get(callback_query.from_user.id, {}).update({"state": None, "convert_compress_data": {}})
+    await callback_query.answer("تم الإلغاء")
+    await callback_query.message.edit_reply_markup(reply_markup=None)
+
+@bot.on_callback_query(filters.regex(r"^ccfmt_(mp4|mkv|webm|mp3|aac|wav)$"))
+async def convert_compress_format_callback(client, callback_query):
+    import subprocess
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    data = users[user_id].get("convert_compress_data") or {}
+    msg = data.get("message")
+    if not msg:
+        await callback_query.answer("انتهت بيانات الملف. ابدأ من جديد.", show_alert=True)
+        return
+    fmt = callback_query.matches[0].group(1)
+    await callback_query.answer("بدأ التحويل والضغط")
+    users[user_id]["state"] = None
+    status = await callback_query.message.reply_text("⬇️ جاري تنزيل الملف...")
+    folder = get_user_folder(user_id)
+    stamp = int(time.time())
+    source_name = data.get("file_name") or f"media_{stamp}"
+    ext = Path(source_name).suffix or (".mp4" if fmt in {"mp4","mkv","webm"} else ".mp3")
+    input_path = folder / f"cc_input_{stamp}{ext}"
+    output_path = folder / f"converted_{stamp}.{fmt}"
+    try:
+        downloaded = await client.download_media(msg, file_name=str(input_path))
+        if not downloaded:
+            raise RuntimeError("تعذر تنزيل الملف من تيليجرام")
+        input_path = Path(downloaded)
+        if fmt == "mp4":
+            cmd = [FFMPEG_BIN, "-y", "-i", str(input_path), "-c:v", "libx264", "-crf", "28", "-preset", "medium", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output_path)]
+        elif fmt == "mkv":
+            cmd = [FFMPEG_BIN, "-y", "-i", str(input_path), "-c:v", "libx264", "-crf", "28", "-preset", "medium", "-c:a", "aac", "-b:a", "128k", str(output_path)]
+        elif fmt == "webm":
+            cmd = [FFMPEG_BIN, "-y", "-i", str(input_path), "-c:v", "libvpx-vp9", "-crf", "35", "-b:v", "0", "-c:a", "libopus", "-b:a", "96k", str(output_path)]
+        elif fmt == "mp3":
+            cmd = [FFMPEG_BIN, "-y", "-i", str(input_path), "-vn", "-c:a", "libmp3lame", "-b:a", "128k", str(output_path)]
+        elif fmt == "aac":
+            cmd = [FFMPEG_BIN, "-y", "-i", str(input_path), "-vn", "-c:a", "aac", "-b:a", "128k", str(output_path)]
+        else:
+            cmd = [FFMPEG_BIN, "-y", "-i", str(input_path), "-vn", "-c:a", "pcm_s16le", str(output_path)]
+        await safe_edit_text(status, "⚙️ جاري التحويل والضغط...")
+        result = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=7200)
+        if result.returncode != 0 or not output_path.exists():
+            raise RuntimeError((result.stderr or "فشل FFmpeg")[-1200:])
+        old_size, new_size = input_path.stat().st_size, output_path.stat().st_size
+        await client.send_document(user_id, str(output_path), caption=f"✅ تم التحويل والضغط إلى {fmt.upper()}\n📉 الحجم قبل: {format_size(old_size)}\n📦 الحجم بعد: {format_size(new_size)}")
+        await status.delete()
+    except Exception as e:
+        await safe_edit_text(status, f"❌ تعذر إتمام التحويل: `{str(e)[:900]}`")
+    finally:
+        input_path.unlink(missing_ok=True)
+        output_path.unlink(missing_ok=True)
+        users[user_id]["convert_compress_data"] = {}
+
 # ── /compressvideo command ────────────────────────────────
 @bot.on_message(filters.command("compressvideo") & filters.private)
 async def compressvideo_command(client, message):
@@ -3613,6 +3732,7 @@ if __name__ == "__main__":
             BotCommand("menu",          "📋 القائمة الرئيسية"),
             BotCommand("multi",         "🚀 السحب المتعدد"),
             BotCommand("compressvideo", "🎬 ضغط حجم فيديو"),
+            BotCommand("convertcompress", "🔄 تحويل ثم ضغط ملف"),
             BotCommand("addthumb",      "🖼️ إضافة صورة غلاف لفيديو"),
             BotCommand("removethumb",   "🗑️ إزالة صورة غلاف من فيديو"),
             BotCommand("cancel",        "❌ إلغاء العملية الجارية"),
