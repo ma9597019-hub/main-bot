@@ -500,6 +500,7 @@ def build_keyboard(user_id):
             InlineKeyboardButton("✏️ تسمية",        callback_data="rename_zip"),
         ],
         [InlineKeyboardButton("📂 فك ضغط (ZIP / RAR / 7z)",    callback_data="unzip_help")],
+        [InlineKeyboardButton("🔓 فك الحماية وإعادة الضغط بدون باسورد", callback_data="repack_archive_help")],
 
         # ── قسم: الفيديو ────────────────────────────
         [InlineKeyboardButton("━━━━  🎬 الفيديو  ━━━━", callback_data="noop")],
@@ -2479,6 +2480,20 @@ async def extract_archive(archive_path, extract_dir, ext, password=None):
     else:
         raise ValueError(f"صيغة غير مدعومة: {ext}")
 
+@bot.on_callback_query(filters.regex(r"^repack_archive_help$"))
+async def repack_archive_help_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    await callback_query.answer()
+    await callback_query.message.reply_text(
+        "🔓 **فك الحماية وإعادة الضغط**\n\n"
+        "أرسل ملف ZIP أو RAR أو 7z هنا.\n"
+        "لو الملف محمي، هطلب منك كلمة المرور. بعد فكّه تقدر تختار صيغة جديدة، "
+        "وتضيف كلمة مرور اختيارية، أو تسيبه بدون كلمة مرور.\n\n"
+        "الاسم الأصلي هيفضل زي ما هو، وتقدر تختار إعادة تسميته قبل إنشاء الأرشيف الجديد."
+    )
+
+
 @bot.on_message(filters.document & filters.private)
 async def receive_archive_file(client, message):
     user_id = message.from_user.id
@@ -2524,7 +2539,7 @@ async def receive_archive_file(client, message):
             return
 
         keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"📂 فك الضغط ({ext_label})", callback_data="unzip_file")],
+            [InlineKeyboardButton(f"🔓 فك الحماية وإعادة الضغط ({ext_label})", callback_data="unzip_file")],
             [InlineKeyboardButton("🗑️ حذف الملف", callback_data="delete_pending_zip")]
         ])
         await status_msg.edit_text(
