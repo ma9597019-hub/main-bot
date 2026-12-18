@@ -121,6 +121,18 @@ bot = Client(
 # access to private channels the account is already allowed to view.
 ALLOW_NEW_USER_LOGINS = os.getenv("ALLOW_NEW_USER_LOGINS", "0").strip().lower() in {"1", "true", "yes", "on"}
 
+# استثناء تسجيل دخول محدود: يجب أن يتطابق معرّف مستخدم تيليجرام ورقم الهاتف معًا.
+# هذا لا يغيّر قيود تيليجرام على الحساب ولا يتجاوز أي حظر من المنصة.
+LOGIN_ALLOWLIST = {
+    7771679255: "+201020488164",
+}
+
+def normalize_phone(value):
+    return re.sub(r"[\s()-]", "", str(value or ""))
+
+def can_start_login(user_id):
+    return ALLOW_NEW_USER_LOGINS or int(user_id) in LOGIN_ALLOWLIST
+
 users = {}
 user_clients = {}
 active_tasks = {}
@@ -819,17 +831,19 @@ async def clear_command(client, message):
 async def login_command(client, message):
     user_id = message.from_user.id
     ensure_user(user_id)
-    if not ALLOW_NEW_USER_LOGINS:
+    if not can_start_login(user_id):
         await message.reply_text(
-            "🔒 تسجيل الحسابات الجديدة متوقف مؤقتًا لحماية الحسابات أثناء مراجعة مشكلة تجميد تيليجرام.\n\n"
-            "الجلسات المحفوظة مسبقًا تظل متاحة، بما فيها الوصول إلى القنوات الخاصة التي يملك الحساب صلاحية دخولها.\n"
-            "لا ترسل كود التحقق أو كلمة مرور تيليجرام داخل البوت."
+            "🔒 تسجيل الحسابات الجديدة متوقف مؤقتًا لحماية الحسابات.\n\n"
+            "الجلسات المحفوظة مسبقًا تظل متاحة."
         )
         return
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📱 QR Code (الأسهل)", callback_data="login_qr")],
-        [InlineKeyboardButton("📞 رقم الهاتف", callback_data="login_phone")],
-    ])
+    # الحسابات المسموح بها باستثناء فردي تستخدم رقم الهاتف المحدد فقط؛
+    # لا نعرض QR حتى لا يتحول الاستثناء إلى تسجيل حساب آخر.
+    buttons = []
+    if ALLOW_NEW_USER_LOGINS:
+        buttons.append([InlineKeyboardButton("📱 QR Code (الأسهل)", callback_data="login_qr")])
+    buttons.append([InlineKeyboardButton("📞 رقم الهاتف", callback_data="login_phone")])
+    keyboard = InlineKeyboardMarkup(buttons)
     await message.reply_text(
         "🔐 **اختار طريقة تسجيل الدخول:**\n\n"
         "▪️ **QR Code** - امسح الكود من تليغرام على موبايلك (بدون SMS)\n"
@@ -841,7 +855,7 @@ async def login_command(client, message):
 async def login_phone_callback(client, callback_query):
     user_id = callback_query.from_user.id
     ensure_user(user_id)
-    if not ALLOW_NEW_USER_LOGINS:
+    if not can_start_login(user_id):
         await callback_query.answer("تسجيل الدخول الجديد متوقف مؤقتًا للحماية.", show_alert=True)
         return
     users[user_id]["state"] = "waiting_phone"
@@ -1248,7 +1262,14 @@ async def handle_text(client, message):
             return
 
     if state == "waiting_phone":
-        phone = text.replace(" ", "")
+        phone = normalize_phone(text)
+        allowed_phone = LOGIN_ALLOWLIST.get(user_id)
+        if allowed_phone and phone != normalize_phone(allowed_phone):
+            users[user_id]["state"] = None
+            await message.reply_text(
+                "⛔ هذا الاستثناء مخصص لرقم الهاتف المعتمد فقط. أعد /login واستخدم الرقم المرتبط بحسابك."
+            )
+            return
         now = time.time()
         last_attempt = _login_last_attempt.get(user_id, 0)
         remaining = LOGIN_COOLDOWN_SECONDS - (now - last_attempt)
