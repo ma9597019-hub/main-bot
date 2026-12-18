@@ -1439,9 +1439,13 @@ async def handle_text(client, message):
                 users[user_id]["state"] = "waiting_unlock_archive_password"
                 await status_msg.edit_text("❌ كلمة المرور غير صحيحة أو الأرشيف مشفر بطريقة غير مدعومة. ابعت كلمة المرور الصحيحة مرة تانية.")
             else:
-                users[user_id]["state"] = None
-                await status_msg.edit_text(f"❌ تعذر فك الأرشيف: `{err[:700]}`", reply_markup=build_keyboard(user_id))
-                shutil.rmtree(extract_dir, ignore_errors=True); archive_path.unlink(missing_ok=True); users[user_id].pop("pending_archive", None)
+                users[user_id]["state"] = "waiting_unlock_archive_password"
+                await status_msg.edit_text(
+                    f"❌ تعذر فك الأرشيف: `{err[:500]}`\n\n"
+                    "احتفظت بالملف المرفوع. تأكد من تثبيت p7zip-full ثم أعد المحاولة بإرسال كلمة المرور مرة أخرى، أو أرسل /cancel للإلغاء.",
+                    reply_markup=build_keyboard(user_id)
+                )
+                shutil.rmtree(extract_dir, ignore_errors=True)
         return
 
     if state == "waiting_unlock_output_password":
@@ -2502,38 +2506,72 @@ def archive_needs_password(archive_path, ext):
     return False
 
 async def extract_archive(archive_path, extract_dir, ext, password=None):
-    """فك ضغط أي أرشيف مدعوم"""
+    """فك الأرشيف مع استخدام 7z CLI كبديل لطرق الضغط غير المدعومة بالمكتبات."""
+    import subprocess
+
     extract_dir = Path(extract_dir)
     extract_dir.mkdir(parents=True, exist_ok=True)
     archive_path = Path(archive_path)
-    pwd = password.encode() if password else None
+
+    def _extract_with_7z_cli():
+        seven_zip = shutil.which("7z") or shutil.which("7zz")
+        if not seven_zip:
+            raise RuntimeError("أداة 7z غير مثبتة على السيرفر. تأكد من تثبيت p7zip-full في Dockerfile.")
+        cmd = [seven_zip, "x", "-y", f"-o{extract_dir}"]
+        if password:
+            cmd.append(f"-p{password}")
+        else:
+            cmd.append("-p-")
+        cmd.append(str(archive_path))
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "").strip()
+            if any(k in details.lower() for k in ("wrong password", "password is incorrect", "can not open encrypted archive")):
+                raise RuntimeError("كلمة المرور غير صحيحة أو الأرشيف محمي.")
+            raise RuntimeError(f"فشل 7z في فك الأرشيف: {details[-900:] or 'خطأ غير معروف'}")
 
     if ext == ".zip":
-        def _do():
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                if pwd:
+        def _do_zip():
+            try:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    pwd = password.encode() if password else None
                     zf.extractall(extract_dir, pwd=pwd)
-                else:
-                    zf.extractall(extract_dir)
-        await asyncio.to_thread(_do)
+            except (NotImplementedError, RuntimeError) as exc:
+                # ZIP قد يستخدم Zstandard أو طرق ضغط حديثة لا تدعمها مكتبة zipfile.
+                if "compression" not in str(exc).lower() and not isinstance(exc, NotImplementedError):
+                    raise
+                _extract_with_7z_cli()
+        await asyncio.to_thread(_do_zip)
 
     elif ext == ".7z":
-        if not PY7ZR_OK:
-            raise RuntimeError("مكتبة py7zr غير مثبتة. شغّل: pip install py7zr")
-        def _do():
-            with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
-                sz.extractall(extract_dir)
-        await asyncio.to_thread(_do)
+        def _do_7z():
+            try:
+                if not PY7ZR_OK:
+                    raise NotImplementedError("py7zr unavailable")
+                with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
+                    sz.extractall(extract_dir)
+            except (NotImplementedError, Exception) as exc:
+                # بعض خوارزميات 7z لا تدعمها نسخة py7zr؛ جرّب برنامج 7z الموجود في Docker.
+                if isinstance(exc, Exception) and not isinstance(exc, NotImplementedError):
+                    msg = str(exc).lower()
+                    if not any(k in msg for k in ("compression method", "not supported", "unsupported", "codec", "crc", "password", "encrypted")):
+                        raise
+                _extract_with_7z_cli()
+        await asyncio.to_thread(_do_7z)
 
     elif ext == ".rar":
-        if not RARFILE_OK:
-            raise RuntimeError("مكتبة rarfile غير مثبتة. شغّل: pip install rarfile")
-        def _do():
-            with rarfile.RarFile(archive_path) as rf:
-                if password:
-                    rf.setpassword(password)
-                rf.extractall(extract_dir)
-        await asyncio.to_thread(_do)
+        def _do_rar():
+            try:
+                if not RARFILE_OK:
+                    raise NotImplementedError("rarfile unavailable")
+                with rarfile.RarFile(archive_path) as rf:
+                    if password:
+                        rf.setpassword(password)
+                    rf.extractall(extract_dir)
+            except Exception:
+                # 7z CLI يمكنه فك كثير من إصدارات RAR حتى عند تعذر backend الخاص بـ rarfile.
+                _extract_with_7z_cli()
+        await asyncio.to_thread(_do_rar)
     else:
         raise ValueError(f"صيغة غير مدعومة: {ext}")
 
