@@ -1563,7 +1563,7 @@ async def run_single_download(client, message, channel_c, channel_username, mess
         if mode == "direct":
             sent = False
             last_copy_err = None
-            if channel_username and not is_user_logged_in(user_id):
+            if channel_username:
                 try:
                     copied = await client.copy_message(
                         chat_id=user_id, from_chat_id=channel_username, message_id=message_id
@@ -1602,7 +1602,8 @@ async def run_single_download(client, message, channel_c, channel_username, mess
                 result = await download_and_send(client, fetch_client, target_msg, user_id, folder, status_msg=status_msg)
                 if result is not True:
                     await status_msg.edit_text(
-                        f"⚠️ مفيش حاجة اتبعتت: الرسالة نوعها `{result}` ومفيهاش نص أو ميديا أقدر أرسلها.",
+                        "ℹ️ الرسالة دي فارغة أو من نوع خدمة/محتوى غير قابل لإعادة الإرسال، "
+                        "فتيليجرام لم يسمح بنسخها. تم تخطيها بدون اعتبارها خطأ في السحب.",
                         reply_markup=build_keyboard(user_id)
                     )
                     return
@@ -1895,10 +1896,9 @@ async def send_special(client, user_id, msg):
             return True
     except Exception:
         raise
-    if getattr(msg, "service", None):
-        return f"رسالة خدمة ({msg.service})"
-    media = getattr(msg, "media", None)
-    return str(media) if media else "فارغة (بدون نص أو ميديا)"
+    # بعض رسائل تيليجرام خدمية أو فارغة ولا يمكن إعادة إرسالها كنص/ميديا.
+    # أعد None حتى يتعامل معها مسار السحب المباشر كتخطي طبيعي، لا كفشل.
+    return None
 
 async def send_file_with_split(client, user_id, path, file_name, msg, status_msg=None):
     """إرسال ملف مع تقسيم تلقائي لو أكبر من 2 GB."""
@@ -1917,7 +1917,9 @@ async def send_file_with_split(client, user_id, path, file_name, msg, status_msg
     is_photo = bool(msg.photo)
 
     if file_size <= MAX_UPLOAD_PART_BYTES:
-        # ملف صغير — إرسال عادي بالاسم الصح
+        # ملف صغير — أرسل الميديا بالكابشن الأصلي. لو Telegram رفض الكابشن
+        # (تنسيق/طول/كيانات)، أرسل الصورة أو الملف أولاً ثم أرسل النص منفصلاً
+        # حتى لا نفقد نص المنشور المصاحب للصورة.
         up_prog = None
         if status_msg is not None:
             up_prog = Progress(
@@ -1926,18 +1928,36 @@ async def send_file_with_split(client, user_id, path, file_name, msg, status_msg
                 title="رفع ⬆️",
                 file_name=display_name
             )
-        try:
+
+        async def _send_media(include_caption=True):
+            caption_args = cap_kw if include_caption else {}
+            common = {"progress": up_prog, **caption_args}
             if is_video:
                 try:
-                    await client.send_video(user_id, str(path), file_name=display_name, progress=up_prog, **cap_kw)
+                    return await client.send_video(
+                        user_id, str(path), file_name=display_name, **common
+                    )
                 except Exception:
-                    await client.send_document(user_id, str(path), file_name=display_name, progress=up_prog, **cap_kw)
-            elif is_audio:
-                await client.send_audio(user_id, str(path), file_name=display_name, progress=up_prog, **cap_kw)
-            elif is_photo:
-                await client.send_photo(user_id, str(path), progress=up_prog, **cap_kw)
-            else:
-                await client.send_document(user_id, str(path), file_name=display_name, progress=up_prog, **cap_kw)
+                    return await client.send_document(
+                        user_id, str(path), file_name=display_name, **common
+                    )
+            if is_audio:
+                return await client.send_audio(user_id, str(path), file_name=display_name, **common)
+            if is_photo:
+                return await client.send_photo(user_id, str(path), **common)
+            return await client.send_document(
+                user_id, str(path), file_name=display_name, **common
+            )
+
+        try:
+            try:
+                await _send_media(include_caption=True)
+            except Exception:
+                if not cap_kw:
+                    raise
+                # احتفظ بالميديا حتى لو تعذر إرفاق النص كـ caption.
+                await _send_media(include_caption=False)
+                await send_text_safe(client, user_id, msg.caption)
         finally:
             if up_prog:
                 up_prog.cleanup()
@@ -1986,6 +2006,11 @@ async def send_file_with_split(client, user_id, path, file_name, msg, status_msg
                 up_prog.cleanup()
             part_path.unlink(missing_ok=True)
 
+    # في حالة تقسيم الملف الكبير، أرسل نص المنشور الأصلي أيضاً؛
+    # كابشن الأجزاء يشرح أرقام الأجزاء ولا يستبدل نص المصدر.
+    if msg.caption:
+        await send_text_safe(client, user_id, msg.caption)
+
 async def download_and_send(client, fetch_client, msg, user_id, folder, status_msg=None):
     if has_media(msg):
         file_name = get_media_file_name(msg, msg.id)
@@ -2017,7 +2042,27 @@ async def download_and_send(client, fetch_client, msg, user_id, folder, status_m
     if text:
         await send_text_safe(client, user_id, text)
         return True
-    return await send_special(client, user_id, msg)
+    special_result = await send_special(client, user_id, msg)
+    if special_result is True:
+        return True
+
+    # أنواع رسائل تيليجرام التي لا يدعمها مسار التنزيل المحلي قد ينجح نسخها
+    # مباشرةً إذا كان البوت لديه صلاحية الوصول إلى المصدر.
+    source_chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    if source_chat_id and getattr(msg, "id", None):
+        try:
+            copied = await client.copy_message(
+                chat_id=user_id,
+                from_chat_id=source_chat_id,
+                message_id=msg.id,
+            )
+            if copied:
+                return True
+        except Exception as copy_error:
+            print(f"⚠️ تعذر نسخ نوع الرسالة غير المدعوم مباشرة: {type(copy_error).__name__}: {copy_error}")
+
+    # None تعني رسالة فارغة/خدمية/نوع غير قابل للإرسال، وليست خطأ تنزيل.
+    return None
 
 SEND_DELAY = 1.5                # إيقاع محافظ لتقليل ضغط الطلبات
 DOWNLOAD_AHEAD = 2              # تقليل التحميل المسبق
@@ -2030,6 +2075,17 @@ MEDIA_ATTRS = ("document", "video", "photo", "audio", "voice", "animation", "vid
 
 def has_media(msg):
     return any(getattr(msg, a, None) is not None for a in MEDIA_ATTRS)
+
+def has_sendable_content(msg):
+    """استبعاد الرسائل الفارغة والخدمية قبل السحب المتعدد المباشر."""
+    if not msg or getattr(msg, "empty", False) or getattr(msg, "service", False):
+        return False
+    if getattr(msg, "text", None) or getattr(msg, "caption", None) or has_media(msg):
+        return True
+    if any(getattr(msg, attr, None) is not None for attr in ("poll", "venue", "location", "contact")):
+        return True
+    # بعض الأنواع الخاصة لها media دون أن تكون ضمن أنواع الملفات القابلة للتنزيل.
+    return getattr(msg, "media", None) is not None
 
 async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event):
     result = []
@@ -2054,7 +2110,7 @@ async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event):
             msgs = [msgs]
         result.extend(
             m for m in msgs
-            if m and not getattr(m, "empty", False) and not getattr(m, "service", False)
+            if has_sendable_content(m)
             and isinstance(getattr(m, "id", None), int) and m.id > 0
         )
         # تأخير عشوائي بين كل batch لتجنب حظر الحساب
@@ -2110,7 +2166,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
             return
 
         dl_sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
-        stats = {"done": 0, "failed": 0, "last_error": "", "bulk_error": "", "current": "", "dl_total": 0, "dl_done": 0, "t0": 0.0, "inflight": {}}
+        stats = {"done": 0, "failed": 0, "skipped": 0, "last_error": "", "bulk_error": "", "current": "", "dl_total": 0, "dl_done": 0, "t0": 0.0, "inflight": {}}
         pace = [SEND_DELAY]
         bulk_fail = [0]
 
@@ -2325,7 +2381,19 @@ async def run_message_range_download(client, message, first_link, last_link, for
                             if text:
                                 await with_flood(lambda: send_text_safe(client, user_id, text))
                             else:
-                                await with_flood(lambda: send_special(client, user_id, msg))
+                                special_result = await with_flood(lambda: send_special(client, user_id, msg))
+                                if special_result is not True:
+                                    source_chat_id = getattr(getattr(msg, "chat", None), "id", None) or chat_target
+                                    try:
+                                        copied = await with_flood(lambda: client.copy_message(
+                                            chat_id=user_id,
+                                            from_chat_id=source_chat_id,
+                                            message_id=msg.id,
+                                        ))
+                                    except Exception:
+                                        copied = None
+                                    if not copied:
+                                        stats["skipped"] += 1
                         else:
                             async with dl_sem:
                                 if cancel_event.is_set():
@@ -2385,6 +2453,8 @@ async def run_message_range_download(client, message, first_link, last_link, for
             failed_txt = ""
             if stats["failed"]:
                 failed_txt = f"\n⚠️ فشل: {stats['failed']}\n🔎 آخر خطأ: `{stats['last_error']}`"
+            if stats.get("skipped", 0):
+                failed_txt += f"\n↩️ تم تخطي رسائل غير قابلة للإرسال: {stats['skipped']}"
             if stats["bulk_error"]:
                 failed_txt += f"\nℹ️ التحويل المجمّع: `{stats['bulk_error']}`"
             if mode == "direct":
@@ -2570,17 +2640,37 @@ async def receive_archive_file(client, message):
         # مش أرشيف — تجاهل (سيتعامل معه هاندلر آخر لو في)
         return
 
-    folder = get_user_folder(user_id)
     ext_label = ext.upper().lstrip(".")
     status_msg = await message.reply_text(f"⬇️ جاري تحميل ملف {ext_label}...")
+    # ضع كل عملية أرشيف في مجلد مستقل خارج مجلد التنزيلات العادي؛
+    # أوامر /clear وعمليات الضغط الأخرى لن تحذف ملف .temp أثناء تنزيله.
+    archive_jobs_root = TEMP_DIR / "archive_jobs" / str(user_id)
+    archive_jobs_root.mkdir(parents=True, exist_ok=True)
+    job_dir = archive_jobs_root / f"{int(time.time() * 1000)}_{random.randint(1000, 999999)}"
+    job_dir.mkdir(parents=True, exist_ok=False)
+    safe_file_name = Path(file_name).name or f"archive{ext}"
+    archive_path = job_dir / safe_file_name
+    task_id = f"{user_id}_archdl_{int(time.time() * 1000)}"
+    progress_dl = Progress(status_msg, task_id, title=f"تحميل {ext_label} ⬇️", file_name=file_name)
     try:
-        archive_path = folder / file_name
-        task_id = f"{user_id}_archdl_{int(time.time())}"
-        progress_dl = Progress(status_msg, task_id, title=f"تحميل {ext_label} ⬇️", file_name=file_name)
-        await client.download_media(message=message, file_name=str(archive_path), progress=progress_dl)
-        progress_dl.cleanup()
-
-        users[user_id]["pending_archive"] = {"path": str(archive_path), "ext": ext, "name": file_name}
+        # مرّر المجلد إلى Pyrogram بدل المسار النهائي؛ في بعض الإصدارات
+        # ينشئ Pyrogram ملفاً وسيطاً بلاحقة .temp ثم يعيد تسميته.
+        downloaded_path = await client.download_media(
+            message=message, file_name=str(job_dir) + "/", progress=progress_dl
+        )
+        if not downloaded_path:
+            raise RuntimeError("Telegram لم يُرجع مسار الملف بعد التنزيل.")
+        downloaded_path = Path(downloaded_path)
+        if not downloaded_path.is_file():
+            raise FileNotFoundError(f"ملف التنزيل غير موجود بعد انتهاء العملية: {downloaded_path}")
+        if downloaded_path != archive_path:
+            downloaded_path.replace(archive_path)
+        if not archive_path.is_file() or archive_path.stat().st_size <= 0:
+            raise FileNotFoundError("اكتمل التنزيل لكن الملف النهائي غير موجود أو فارغ.")
+        users[user_id]["pending_archive"] = {
+            "path": str(archive_path), "ext": ext, "name": safe_file_name,
+            "job_dir": str(job_dir)
+        }
 
         # تحقق هل يحتاج باسورد
         needs_pwd = await asyncio.to_thread(archive_needs_password, archive_path, ext)
@@ -2603,7 +2693,10 @@ async def receive_archive_file(client, message):
             reply_markup=keyboard
         )
     except Exception as error:
+        shutil.rmtree(job_dir, ignore_errors=True)
         await status_msg.edit_text(f"❌ فشل تحميل الملف:\n`{error}`")
+    finally:
+        progress_dl.cleanup()
 
 async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, password=None):
     """يفك الأرشيف ثم يتيح إعادة ضغطه مع الاحتفاظ بالاسم الأصلي افتراضياً."""
@@ -2707,6 +2800,7 @@ async def repack_execute_callback(client, callback_query):
         shutil.rmtree(data["dir"], ignore_errors=True)
         Path(data.get("source", "")).unlink(missing_ok=True)
         out_path.unlink(missing_ok=True)
+        shutil.rmtree(Path(data["source"]).parent, ignore_errors=True)
         users[user_id].pop("pending_repack", None)
         users[user_id]["state"] = None
         await status.edit_text("✅ تم إنشاء الأرشيف وإرساله بالاسم المطلوب.", reply_markup=build_keyboard(user_id))
@@ -2720,7 +2814,10 @@ async def repack_cancel_callback(client, callback_query):
     users.get(user_id, {})["state"] = None
     if data:
         shutil.rmtree(data.get("dir", ""), ignore_errors=True)
-        Path(data.get("source", "")).unlink(missing_ok=True)
+        source_path = Path(data.get("source", ""))
+        source_path.unlink(missing_ok=True)
+        if str(source_path) not in ("", "."):
+            shutil.rmtree(source_path.parent, ignore_errors=True)
     await callback_query.answer("تم إلغاء العملية.")
     await callback_query.message.reply_text("تم إلغاء إعادة الضغط.", reply_markup=build_keyboard(user_id))
 
@@ -2758,7 +2855,9 @@ async def delete_pending_zip_callback(client, callback_query):
     # مسح pending_archive (الجديد)
     arch_info = user.pop("pending_archive", None)
     if arch_info:
-        Path(arch_info["path"]).unlink(missing_ok=True)
+        archive_file = Path(arch_info["path"])
+        archive_file.unlink(missing_ok=True)
+        shutil.rmtree(arch_info.get("job_dir", str(archive_file.parent)), ignore_errors=True)
     # مسح pending_zip (القديم)
     zip_file = user.pop("pending_zip", None)
     if zip_file:
