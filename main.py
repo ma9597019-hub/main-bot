@@ -1677,7 +1677,7 @@ async def run_single_download(client, message, channel_c, channel_username, mess
     except Exception as error:
         await status_msg.edit_text(f"❌ خطأ: `{error}`")
 
-PARALLEL_PARTS = 1                      # معطّل — الـ parallel يسبب FloodWait
+PARALLEL_PARTS = 1                      # تقسيم الملف الواحد معطّل؛ التوازي بين الملفات محدود
 PARALLEL_MIN_SIZE = 999 * 1024 * 1024  # لن يُفعَّل عملياً
 CHUNK_SIZE = 512 * 1024                # غير مستخدم
 WRITE_BUFFER_BYTES = 64 * 1024 * 1024  # غير مستخدم
@@ -2028,11 +2028,12 @@ async def download_and_send(client, fetch_client, msg, user_id, folder, status_m
         return True
     return await send_special(client, user_id, msg)
 
-SEND_DELAY = 1.5                # إيقاع محافظ لتقليل ضغط الطلبات
-DOWNLOAD_AHEAD = 2              # تقليل التحميل المسبق
+SEND_DELAY = 0.0                # لا نضيف تأخيراً عشوائياً بين الملفات
+DOWNLOAD_AHEAD = 2              # تحميل مسبق محدود
 
-DOWNLOAD_CONCURRENCY = 1        # عملية تنزيل واحدة في المرة
-COPY_CONCURRENCY = 1            # عملية نسخ واحدة في المرة
+DOWNLOAD_CONCURRENCY = 2        # ملفان بالتوازي مع احترام FloodWait
+COPY_CONCURRENCY = 1            # النسخ/الإرسال المتسلسل لتقليل ضغط تيليجرام
+DIRECT_SEND_CONCURRENCY = 1
 BATCH_SIZE = 10                 # دفعات أصغر لتقليل الضغط
 
 MEDIA_ATTRS = ("document", "video", "photo", "audio", "voice", "animation", "video_note", "sticker")
@@ -2148,6 +2149,10 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 text += f"\n⬇️ **التحميل:** `{format_size(got)} / {format_size(stats['dl_total'])}` ({format_size(got / el)}/s)"
             await safe_edit_text(status_msg, text, cancel_markup)
 
+        # تهيئة عداد السرعة والحجم مرة واحدة قبل بدء أي وضع.
+        stats["t0"] = time.time()
+        stats["dl_total"] = sum((get_media_size(m) or 0) for m in messages if has_media(m))
+
         async def process_zip(msg):
             if cancel_event.is_set():
                 return
@@ -2160,7 +2165,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         file_name = get_media_file_name(msg, mid)
                         dest_path = build_original_dest(folder, mid, file_name)
                         sz = get_media_size(msg) or 0
-                        stats["dl_total"] += sz
                         def _cb(cur, tot, _mid=mid):
                             stats["inflight"][_mid] = cur
                         await fast_download(fetch_client, msg, dest_path, progress=_cb)
@@ -2168,8 +2172,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         stats["dl_done"] += sz
                         if user_id in users:
                             users[user_id]["files"].append(str(dest_path))
-                        # تأخير عشوائي بشري بين كل تحميل (0.5 ~ 1.1 ثانية)
-                        await asyncio.sleep(0.3 + random.uniform(0.2, 0.8))
                 else:
                     text_content = msg.text or msg.caption or ""
                     if text_content:
@@ -2331,10 +2333,11 @@ async def run_message_range_download(client, message, first_link, last_link, for
                     try:
                         if not has_media(msg):
                             text = msg.text or msg.caption
-                            if text:
-                                await with_flood(lambda: send_text_safe(client, user_id, text))
-                            else:
-                                await with_flood(lambda: send_special(client, user_id, msg))
+                            async with send_sem:
+                                if text:
+                                    await with_flood(lambda: send_text_safe(client, user_id, text))
+                                else:
+                                    await with_flood(lambda: send_special(client, user_id, msg))
                         else:
                             async with dl_sem:
                                 if cancel_event.is_set():
@@ -2351,12 +2354,11 @@ async def run_message_range_download(client, message, first_link, last_link, for
                                 stats["dl_done"] += get_media_size(msg) or 0
                                 path = res or str(dest)
                                 # إرسال مع تقسيم تلقائي لو الملف أكبر من 2 GB
-                                await with_flood(lambda: asyncio.wait_for(
-                                    send_file_with_split(client, user_id, path, file_name, msg, status_msg=None),
-                                    ITEM_TIMEOUT
-                                ))
-                        # تأخير عشوائي بشري بين كل إرسال (0.5 ~ 1.5 ثانية)
-                        await asyncio.sleep(pace[0] + random.uniform(0.3, 1.0))
+                                async with send_sem:
+                                    await with_flood(lambda: asyncio.wait_for(
+                                        send_file_with_split(client, user_id, path, file_name, msg, status_msg=None),
+                                        ITEM_TIMEOUT
+                                    ))
                     except Exception as e:
                         stats["failed"] += 1
                         stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
@@ -2373,6 +2375,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 if rest:
                     stats["dl_total"] = sum((get_media_size(m) or 0) for m in rest if has_media(m))
                     stats["t0"] = time.time()
+                    send_sem = asyncio.Semaphore(DIRECT_SEND_CONCURRENCY)
 
                     async def ticker():
                         while True:
@@ -2381,10 +2384,12 @@ async def run_message_range_download(client, message, first_link, last_link, for
 
                     ticker_task = asyncio.create_task(ticker())
                     try:
-                        for direct_msg in rest:
+                        # ابدأ مهمتين فقط في نفس الوقت؛ التنزيل متوازٍ والإرسال متسلسل.
+                        for offset in range(0, len(rest), DOWNLOAD_CONCURRENCY):
                             if cancel_event.is_set():
                                 break
-                            await process_direct(direct_msg)
+                            batch = rest[offset:offset + DOWNLOAD_CONCURRENCY]
+                            await asyncio.gather(*(process_direct(m) for m in batch))
                     finally:
                         ticker_task.cancel()
 
