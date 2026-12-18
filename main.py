@@ -2033,7 +2033,7 @@ DOWNLOAD_AHEAD = 2              # تحميل مسبق محدود
 
 DOWNLOAD_CONCURRENCY = 2        # ملفان بالتوازي مع احترام FloodWait
 COPY_CONCURRENCY = 1            # النسخ/الإرسال المتسلسل لتقليل ضغط تيليجرام
-DIRECT_SEND_CONCURRENCY = 1
+DIRECT_SEND_CONCURRENCY = 2
 BATCH_SIZE = 10                 # دفعات أصغر لتقليل الضغط
 
 MEDIA_ATTRS = ("document", "video", "photo", "audio", "voice", "animation", "video_note", "sticker")
@@ -2067,9 +2067,6 @@ async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event):
             if m and not getattr(m, "empty", False) and not getattr(m, "service", False)
             and isinstance(getattr(m, "id", None), int) and m.id > 0
         )
-        # تأخير عشوائي بين كل batch لتجنب حظر الحساب
-        if i + BATCH_SIZE < len(ids):
-            await asyncio.sleep(random.uniform(0.5, 1.5))
     return result
 
 @serialize_user_operation
@@ -2143,10 +2140,26 @@ async def run_message_range_download(client, message, first_link, last_link, for
             )
             if stats["current"]:
                 text += f"\n▪️ **الحالي:** `{stats['current']}`"
-            if stats["dl_total"]:
-                got = stats["dl_done"] + sum(stats["inflight"].values())
-                el = max(time.time() - stats["t0"], 1)
-                text += f"\n⬇️ **التحميل:** `{format_size(got)} / {format_size(stats['dl_total'])}` ({format_size(got / el)}/s)"
+            if stats['dl_total']:
+                got = min(stats['dl_total'], stats['dl_done'] + sum(stats['inflight'].values()))
+                samples = stats.setdefault('speed_samples', [])
+                samples.append((now, got))
+                samples[:] = [sample for sample in samples if now - sample[0] <= 10]
+                if got >= stats['dl_total']:
+                    text += (
+                        f"\n⬇️ **التحميل:** `{format_size(got)} / {format_size(stats['dl_total'])}` "
+                        "(اكتمل التنزيل)"
+                    )
+                    if mode == 'direct' and stats['done'] < total:
+                        text += "\n📤 **جاري إرسال الملفات إلى المحادثة...**"
+                else:
+                    first_time, first_bytes = samples[0]
+                    elapsed_window = now - first_time
+                    speed = max(0, got - first_bytes) / elapsed_window if elapsed_window >= 1 else 0
+                    text += (
+                        f"\n⬇️ **التحميل:** `{format_size(got)} / {format_size(stats['dl_total'])}` "
+                        f"({format_size(speed)}/s)"
+                    )
             await safe_edit_text(status_msg, text, cancel_markup)
 
         # تهيئة عداد السرعة والحجم مرة واحدة قبل بدء أي وضع.
@@ -2184,6 +2197,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 stats["failed"] += 1
                 stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
             finally:
+                stats["inflight"].pop(mid, None)
                 stats["done"] += 1
                 await report()
 
@@ -2270,7 +2284,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                     return valid_msgs[i:]
                 stats["done"] += len(chunk)
                 await report()
-                await asyncio.sleep(0.5)
             users[user_id]["ignore_until"] = time.time() + 20
             return []
 
@@ -2324,7 +2337,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                             stats["done"] += 1
                             await asyncio.sleep(pace[0])
                     await report()
-                    await asyncio.sleep(0.5)
             else:
                 async def process_direct(msg):
                     if cancel_event.is_set():
@@ -2363,6 +2375,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         stats["failed"] += 1
                         stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
                     finally:
+                        stats["inflight"].pop(msg.id, None)
                         if path:
                             Path(path).unlink(missing_ok=True)
                             try:
@@ -2384,7 +2397,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
 
                     ticker_task = asyncio.create_task(ticker())
                     try:
-                        # ابدأ مهمتين فقط في نفس الوقت؛ التنزيل متوازٍ والإرسال متسلسل.
+                        # ابدأ مهمتين في نفس الوقت؛ التنزيل والإرسال محدودان بالتوازي الآمن.
                         for offset in range(0, len(rest), DOWNLOAD_CONCURRENCY):
                             if cancel_event.is_set():
                                 break
@@ -3781,8 +3794,28 @@ if __name__ == "__main__":
     print("🚀 Turbo Telegram Multi-Mode Bot Running...")
     print("================================")
 
+    async def start_bot_with_floodwait():
+        try:
+            return await bot.start()
+        except FloodWait as e:
+            wait_seconds = max(1, int(getattr(e, "value", 1))) + 1
+            print(
+                f"⏳ Telegram FloodWait أثناء تسجيل دخول البوت: "
+                f"{wait_seconds} ثانية. سيتم الانتظار ثم محاولة واحدة فقط."
+            )
+            await asyncio.sleep(wait_seconds)
+            try:
+                return await bot.start()
+            except FloodWait as repeated:
+                repeated_wait = max(1, int(getattr(repeated, "value", 1)))
+                print(
+                    f"❌ Telegram ما زال يفرض FloodWait ({repeated_wait} ثانية) "
+                    "بعد الانتظار. إيقاف التشغيل لتجنب تكرار طلبات المصادقة."
+                )
+                raise
+
     async def main():
-        await bot.start()
+        await start_bot_with_floodwait()
         await bot.set_bot_commands([
             BotCommand("start",         "🏠 البدء"),
             BotCommand("menu",          "📋 القائمة الرئيسية"),
