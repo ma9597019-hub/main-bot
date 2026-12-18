@@ -68,63 +68,6 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
     print("❌ خطأ: يرجى إدخال BOT_TOKEN و API_ID و API_HASH داخل ملف .env")
     raise SystemExit
 
-# Railway persistence:
-# Attach a Volume with Mount Path=/data and set DATA_DIR=/data in Variables.
-# All Telegram login sessions (bot + user accounts) are stored under this folder.
-# Downloads and intermediate conversion files remain temporary by design.
-# Railway: default to the mounted persistent volume. Locally, keep data beside the script.
-_IS_RAILWAY = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID") or os.getenv("RAILWAY_SERVICE_ID"))
-_DEFAULT_DATA_DIR = "/data" if _IS_RAILWAY else str(Path(__file__).resolve().parent / "data")
-DATA_DIR = Path(os.getenv("DATA_DIR", _DEFAULT_DATA_DIR)).resolve()
-TEMP_DIR = Path(os.getenv("TEMP_DIR", "/tmp/telegram_bot_temp")).resolve()
-SESSIONS_DIR = DATA_DIR / "user_sessions"
-RECORDINGS_DIR = DATA_DIR / "recordings"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
-TEMP_DIR.mkdir(parents=True, exist_ok=True)
-
-# Fail loudly if the persistent data directory is not writable; otherwise sessions
-# could silently be written to an ephemeral deployment filesystem.
-try:
-    _probe = DATA_DIR / ".write_test"
-    _probe.write_text("ok", encoding="utf-8")
-    _probe.unlink(missing_ok=True)
-except OSError as data_error:
-    raise RuntimeError(
-        f"مجلد حفظ الجلسات غير قابل للكتابة: {DATA_DIR}. "
-        "في Railway اربط Volume على /data واضبط DATA_DIR=/data."
-    ) from data_error
-
-if _IS_RAILWAY and DATA_DIR != Path("/data"):
-    print(f"⚠️ تنبيه: DATA_DIR={DATA_DIR} وليس /data. تأكد أنه مسار Railway Volume دائم.")
-else:
-    print(f"💾 مجلد الجلسات الدائم: {SESSIONS_DIR}")
-
-# One-time migration: preserve sessions from the old local data folder when it
-# is still present during the first deployment with a Railway Volume.
-LEGACY_DATA_DIR = Path(__file__).resolve().parent / "data"
-LEGACY_SESSIONS_DIR = LEGACY_DATA_DIR / "user_sessions"
-if LEGACY_SESSIONS_DIR.exists() and LEGACY_SESSIONS_DIR.resolve() != SESSIONS_DIR.resolve():
-    for old_session in LEGACY_SESSIONS_DIR.iterdir():
-        if old_session.is_file():
-            new_session = SESSIONS_DIR / old_session.name
-            if not new_session.exists():
-                try:
-                    shutil.copy2(old_session, new_session)
-                except OSError as migration_error:
-                    print(f"⚠️ تعذر نقل ملف جلسة قديم {old_session.name}: {migration_error}")
-
-# Keep the bot's own Pyrogram session on the persistent Volume too.
-# Migrate its old file from the application directory if it still exists.
-legacy_bot_session = Path(__file__).resolve().parent / "file_zip_bot.session"
-persistent_bot_session = SESSIONS_DIR / "file_zip_bot.session"
-if legacy_bot_session.exists() and not persistent_bot_session.exists():
-    try:
-        shutil.copy2(legacy_bot_session, persistent_bot_session)
-    except OSError as migration_error:
-        print(f"⚠️ تعذر نقل جلسة البوت القديمة: {migration_error}")
-
 bot = Client(
     "file_zip_bot",
     api_id=int(API_ID),
@@ -132,26 +75,21 @@ bot = Client(
     bot_token=BOT_TOKEN,
     workers=8,
     max_concurrent_transmissions=2,
-    sleep_threshold=30,
-    workdir=str(SESSIONS_DIR)
+    sleep_threshold=30
 )
+
+# Railway: mount a persistent Volume at /data and set DATA_DIR=/data.
+# Temporary download/processing files remain in the container's temporary storage.
+DATA_DIR = Path(os.getenv("DATA_DIR", str(Path(__file__).resolve().parent / "data"))).resolve()
+TEMP_DIR = Path(os.getenv("TEMP_DIR", "/tmp/telegram_bot_temp")).resolve()
+SESSIONS_DIR = DATA_DIR / "user_sessions"
+TEMP_DIR.mkdir(parents=True, exist_ok=True)
+SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 # New user-account logins are paused by default while Telegram account freezes
 # are investigated. Existing authorized sessions continue to work, including
 # access to private channels the account is already allowed to view.
 ALLOW_NEW_USER_LOGINS = os.getenv("ALLOW_NEW_USER_LOGINS", "0").strip().lower() in {"1", "true", "yes", "on"}
-
-# استثناء تسجيل دخول محدود: يجب أن يتطابق معرّف مستخدم تيليجرام ورقم الهاتف معًا.
-# هذا لا يغيّر قيود تيليجرام على الحساب ولا يتجاوز أي حظر من المنصة.
-LOGIN_ALLOWLIST = {
-    7771679255: "+201020488164",
-}
-
-def normalize_phone(value):
-    return re.sub(r"[\s()-]", "", str(value or ""))
-
-def can_start_login(user_id):
-    return ALLOW_NEW_USER_LOGINS or int(user_id) in LOGIN_ALLOWLIST
 
 users = {}
 user_clients = {}
@@ -354,53 +292,64 @@ def clean_user_folder(user_id):
 
 TEXT_EXTS = {".txt", ".json", ".csv", ".html", ".xml", ".md", ".log", ".py"}
 
-def create_zip(files, zip_path):
+def create_zip(files, zip_path, password=None):
+    """إنشاء ZIP؛ التشفير AES يحتاج pyzipper."""
     used = set()
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zip_file:
+    if password:
+        try:
+            import pyzipper
+        except ImportError:
+            raise RuntimeError("لإنشاء ZIP محمي ثبّت pyzipper في requirements.txt")
+        with pyzipper.AESZipFile(zip_path, "w", compression=pyzipper.ZIP_DEFLATED,
+                                 encryption=pyzipper.WZ_AES) as zf:
+            zf.setpassword(password.encode("utf-8"))
+            for file in files:
+                fp = Path(file)
+                arcname = fp.name
+                i = 1
+                while arcname in used:
+                    arcname = f"{fp.stem}_{i}{fp.suffix}"; i += 1
+                used.add(arcname); zf.write(fp, arcname)
+        return
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
         for file in files:
-            file_p = Path(file)
-            arcname = file_p.name
-            i = 1
+            file_p = Path(file); arcname = file_p.name; i = 1
             while arcname in used:
-                arcname = f"{file_p.stem}_{i}{file_p.suffix}"
-                i += 1
+                arcname = f"{file_p.stem}_{i}{file_p.suffix}"; i += 1
             used.add(arcname)
             comp = zipfile.ZIP_DEFLATED if file_p.suffix.lower() in TEXT_EXTS else zipfile.ZIP_STORED
-            zip_file.write(file_p, arcname=arcname, compress_type=comp)
+            zf.write(file_p, arcname=arcname, compress_type=comp)
 
 def create_7z(files, out_path, password=None):
-    """ضغط الملفات بصيغة 7z"""
     if not PY7ZR_OK:
-        raise RuntimeError("مكتبة py7zr غير مثبتة. شغّل: pip install py7zr")
-    out_path = Path(out_path)
-    kw = {"password": password} if password else {}
-    with py7zr.SevenZipFile(out_path, mode="w", **kw) as sz:
+        raise RuntimeError("مكتبة py7zr غير مثبتة. أضف py7zr إلى requirements.txt")
+    kw = {"password": password, "header_encryption": True} if password else {}
+    with py7zr.SevenZipFile(Path(out_path), mode="w", **kw) as sz:
         for file in files:
             fp = Path(file)
-            if fp.exists():
-                sz.write(fp, arcname=fp.name)
+            if fp.exists(): sz.write(fp, arcname=fp.name)
 
-def create_rar(files, out_path):
-    """ضغط الملفات بصيغة RAR عن طريق rar CLI"""
+def create_rar(files, out_path, password=None):
     import subprocess
-    out_path = Path(out_path)
     rar_bin = shutil.which("rar") or shutil.which("rar5")
     if not rar_bin:
-        raise RuntimeError("برنامج rar غير مثبت على السيرفر. شغّل: apt install rar")
-    cmd = [rar_bin, "a", "-ep", str(out_path)] + [str(Path(f)) for f in files if Path(f).exists()]
+        raise RuntimeError("إنشاء RAR يحتاج تثبيت برنامج rar على السيرفر؛ اختر ZIP أو 7z.")
+    cmd = [rar_bin, "a", "-ep"]
+    if password: cmd.append(f"-p{password}")
+    cmd += [str(out_path)] + [str(Path(f)) for f in files if Path(f).exists()]
     result = subprocess.run(cmd, capture_output=True)
-    if result.returncode not in (0, 1):  # 1 = warning قبول
-        raise RuntimeError(f"rar فشل: {result.stderr.decode()[:200]}")
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"rar فشل: {result.stderr.decode(errors='ignore')[:200]}")
 
-async def create_archive(files, out_path, fmt):
+async def create_archive(files, out_path, fmt, password=None):
     """واجهة موحدة لإنشاء أرشيف بأي صيغة"""
     fmt = fmt.lower().lstrip(".")
     if fmt == "zip":
-        await asyncio.to_thread(create_zip, files, out_path)
+        await asyncio.to_thread(create_zip, files, out_path, password)
     elif fmt == "7z":
-        await asyncio.to_thread(create_7z, files, out_path)
+        await asyncio.to_thread(create_7z, files, out_path, password)
     elif fmt == "rar":
-        await asyncio.to_thread(create_rar, files, out_path)
+        await asyncio.to_thread(create_rar, files, out_path, password)
     else:
         raise ValueError(f"صيغة غير مدعومة: {fmt}")
 
@@ -550,7 +499,8 @@ def build_keyboard(user_id):
             InlineKeyboardButton("🔀 تغيير الصيغة", callback_data="pick_compress_fmt"),
             InlineKeyboardButton("✏️ تسمية",        callback_data="rename_zip"),
         ],
-        [InlineKeyboardButton("🔓 فك وإعادة ضغط بدون باسورد", callback_data="unzip_help")],
+        [InlineKeyboardButton("📂 فك ضغط (ZIP / RAR / 7z)",    callback_data="unzip_help")],
+        [InlineKeyboardButton("🔓 فك حماية أرشيف وإعادة ضغطه بدون باسورد", callback_data="unlock_archive_start")],
 
         # ── قسم: الفيديو ────────────────────────────
         [InlineKeyboardButton("━━━━  🎬 الفيديو  ━━━━", callback_data="noop")],
@@ -806,7 +756,7 @@ async def show_start_message(client, chat_id, first_name):
             "🚀 **بوت للسحب والضغط مع دعم القنوات الخاصة التي يملك حسابك صلاحية الوصول إليها**.\n\n"
             f"🔐 **حالة الحساب:** {status_text}\n\n"
             "📁 أرسل روابط تلغرام، أو وجه رسالة من قناة خاصة، أو ملفات مباشرة.\n"
-            "🔓 فك الأرشيف وإعادة ضغطه 7z بدون كلمة مرور: ZIP • RAR • 7z\n"
+            "📂 فك ضغط: ZIP • RAR • 7z (مع دعم كلمة المرور)\n"
             "🚀 السحب المتعدد: بدل ما تبعت رابط رابط، ابعت أول رابط وآخر رابط."
         ),
         reply_markup=build_keyboard(chat_id)
@@ -851,19 +801,17 @@ async def clear_command(client, message):
 async def login_command(client, message):
     user_id = message.from_user.id
     ensure_user(user_id)
-    if not can_start_login(user_id):
+    if not ALLOW_NEW_USER_LOGINS:
         await message.reply_text(
-            "🔒 تسجيل الحسابات الجديدة متوقف مؤقتًا لحماية الحسابات.\n\n"
-            "الجلسات المحفوظة مسبقًا تظل متاحة."
+            "🔒 تسجيل الحسابات الجديدة متوقف مؤقتًا لحماية الحسابات أثناء مراجعة مشكلة تجميد تيليجرام.\n\n"
+            "الجلسات المحفوظة مسبقًا تظل متاحة، بما فيها الوصول إلى القنوات الخاصة التي يملك الحساب صلاحية دخولها.\n"
+            "لا ترسل كود التحقق أو كلمة مرور تيليجرام داخل البوت."
         )
         return
-    # الحسابات المسموح بها باستثناء فردي تستخدم رقم الهاتف المحدد فقط؛
-    # لا نعرض QR حتى لا يتحول الاستثناء إلى تسجيل حساب آخر.
-    buttons = []
-    if ALLOW_NEW_USER_LOGINS:
-        buttons.append([InlineKeyboardButton("📱 QR Code (الأسهل)", callback_data="login_qr")])
-    buttons.append([InlineKeyboardButton("📞 رقم الهاتف", callback_data="login_phone")])
-    keyboard = InlineKeyboardMarkup(buttons)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📱 QR Code (الأسهل)", callback_data="login_qr")],
+        [InlineKeyboardButton("📞 رقم الهاتف", callback_data="login_phone")],
+    ])
     await message.reply_text(
         "🔐 **اختار طريقة تسجيل الدخول:**\n\n"
         "▪️ **QR Code** - امسح الكود من تليغرام على موبايلك (بدون SMS)\n"
@@ -875,7 +823,7 @@ async def login_command(client, message):
 async def login_phone_callback(client, callback_query):
     user_id = callback_query.from_user.id
     ensure_user(user_id)
-    if not can_start_login(user_id):
+    if not ALLOW_NEW_USER_LOGINS:
         await callback_query.answer("تسجيل الدخول الجديد متوقف مؤقتًا للحماية.", show_alert=True)
         return
     users[user_id]["state"] = "waiting_phone"
@@ -1098,12 +1046,43 @@ async def multi_scrape_help_callback(client, callback_query):
 async def unzip_help_callback(client, callback_query):
     await callback_query.answer()
     await callback_query.message.reply_text(
-        "🔓 **فك الأرشيف وإعادة ضغطه بدون كلمة مرور**\n\n"
+        "📂 **فك الضغط المتعدد الصيغ**\n\n"
         "✅ الصيغ المدعومة: `.zip` | `.rar` | `.7z`\n\n"
         "أرسل أي ملف مضغوط هنا، وبعد اكتمال التحميل:\n"
-        "• إذا كان محمياً، أرسل كلمة المرور.\n"
-        "• سيستخرج البوت الملفات ثم يجمعها في أرشيف `.7z` جديد بدون كلمة مرور.\n"
-        "• سيُرسل لك الأرشيف الجديد كملف واحد."
+        "• **بدون باسورد:** يظهر لك زر 📂 فك الضغط مباشرة.\n"
+        "• **بباسورد:** يطلب منك كلمة المرور تلقائياً، أرسلها وسيفك الضغط.\n\n"
+        "🔑 يدعم أرشيفات مشفرة بكلمة مرور.\n\n"
+        "🔓 لإزالة كلمة المرور وإعادة إرسال الأرشيف بدون حماية، استخدم زر «فك حماية أرشيف» من القائمة الرئيسية."
+    )
+
+@bot.on_callback_query(filters.regex("^unlock_archive_start$"))
+async def unlock_archive_start_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    users[user_id]["state"] = "waiting_unlock_archive"
+    users[user_id].pop("pending_archive", None)
+    await callback_query.answer()
+    await callback_query.message.reply_text(
+        "🔓 **فك حماية الأرشيف**\n\n"
+        "أرسل ملف ZIP أو 7z أو RAR المحمي بكلمة مرور.\n"
+        "سأطلب كلمة المرور، ثم تختار صيغة ZIP أو 7z أو RAR، وبعدها يمكنك إضافة كلمة مرور جديدة أو تخطيها.\n\n"
+        "للأرشيف غير المحمي أرسل `/skip` بدل كلمة المرور."
+    )
+
+@bot.on_callback_query(filters.regex(r"^unlock_fmt_(zip|7z|rar)$"))
+async def unlock_output_format_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    work = users[user_id].get("unlock_work")
+    if not work:
+        await callback_query.answer("انتهت العملية؛ ارفع الملف من جديد.", show_alert=True); return
+    fmt = callback_query.matches[0].group(1)
+    work["fmt"] = fmt
+    users[user_id]["state"] = "waiting_unlock_output_password"
+    await callback_query.answer(f"تم اختيار {fmt.upper()}")
+    await callback_query.message.reply_text(
+        f"🔐 اختر كلمة مرور للملف الجديد بصيغة {fmt.upper()}.\n\n"
+        "أرسل كلمة المرور التي تريدها، أو أرسل /skip لإنشاء الملف بدون كلمة مرور."
     )
 
 @bot.on_callback_query(filters.regex("^multi_execute_help$"))
@@ -1282,14 +1261,7 @@ async def handle_text(client, message):
             return
 
     if state == "waiting_phone":
-        phone = normalize_phone(text)
-        allowed_phone = LOGIN_ALLOWLIST.get(user_id)
-        if allowed_phone and phone != normalize_phone(allowed_phone):
-            users[user_id]["state"] = None
-            await message.reply_text(
-                "⛔ هذا الاستثناء مخصص لرقم الهاتف المعتمد فقط. أعد /login واستخدم الرقم المرتبط بحسابك."
-            )
-            return
+        phone = text.replace(" ", "")
         now = time.time()
         last_attempt = _login_last_attempt.get(user_id, 0)
         remaining = LOGIN_COOLDOWN_SECONDS - (now - last_attempt)
@@ -1441,13 +1413,63 @@ async def handle_text(client, message):
             await status_msg.edit_text(f"❌ خطأ: `{e}`\n\nاضغط تسجيل الدخول وحاول من جديد.")
         return
 
+    if state == "waiting_unlock_archive_password":
+        password = "" if text.lower() == "/skip" else text
+        arch_info = users[user_id].get("pending_archive")
+        if not arch_info:
+            users[user_id]["state"] = None
+            await message.reply_text("⚠️ مفيش ملف أرشيف معلّق. ابدأ من القائمة وارفع الملف من جديد.", reply_markup=build_keyboard(user_id)); return
+        archive_path = Path(arch_info["path"])
+        if not archive_path.exists():
+            users[user_id]["state"] = None; users[user_id].pop("pending_archive", None)
+            await message.reply_text("❌ الملف المؤقت مش موجود. ارفع الملف مرة تانية.", reply_markup=build_keyboard(user_id)); return
+        extract_dir = archive_path.parent / f"unlock_{user_id}_{int(time.time())}"
+        status_msg = await message.reply_text("🔐 جاري فك الأرشيف والتحقق من كلمة المرور...")
+        try:
+            await extract_archive(archive_path, extract_dir, arch_info["ext"], password=password or None)
+            extracted_files = [x for x in extract_dir.rglob("*") if x.is_file()]
+            if not extracted_files: raise RuntimeError("الأرشيف فارغ أو لم يتم استخراج أي ملفات.")
+            users[user_id]["unlock_work"] = {"extract_dir": str(extract_dir), "source": str(archive_path), "name": Path(arch_info.get("name", "archive")).stem}
+            users[user_id]["state"] = "waiting_unlock_output_format"
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("📦 ZIP", callback_data="unlock_fmt_zip"), InlineKeyboardButton("🗜️ 7z", callback_data="unlock_fmt_7z"), InlineKeyboardButton("📁 RAR", callback_data="unlock_fmt_rar")]])
+            await status_msg.edit_text("✅ تم فك الأرشيف. اختار صيغة الملف الجديد:", reply_markup=kb)
+        except Exception as e:
+            err = str(e)
+            if any(x in err.lower() for x in ("password", "wrong password", "bad password", "crc", "encrypted")):
+                users[user_id]["state"] = "waiting_unlock_archive_password"
+                await status_msg.edit_text("❌ كلمة المرور غير صحيحة أو الأرشيف مشفر بطريقة غير مدعومة. ابعت كلمة المرور الصحيحة مرة تانية.")
+            else:
+                users[user_id]["state"] = None
+                await status_msg.edit_text(f"❌ تعذر فك الأرشيف: `{err[:700]}`", reply_markup=build_keyboard(user_id))
+                shutil.rmtree(extract_dir, ignore_errors=True); archive_path.unlink(missing_ok=True); users[user_id].pop("pending_archive", None)
+        return
+
+    if state == "waiting_unlock_output_password":
+        password = None if text.lower() == "/skip" else text
+        work = users[user_id].get("unlock_work")
+        if not work:
+            users[user_id]["state"] = None
+            await message.reply_text("⚠️ انتهت بيانات العملية. ارفع الأرشيف مرة أخرى.", reply_markup=build_keyboard(user_id)); return
+        fmt = work.get("fmt", "7z")
+        extract_dir = Path(work["extract_dir"])
+        files = [x for x in extract_dir.rglob("*") if x.is_file()]
+        output = extract_dir.parent / f"{work.get('name','archive')}_unlocked.{fmt}"
+        status = await message.reply_text("🗜️ جاري إنشاء الأرشيف الجديد...")
+        try:
+            await create_archive(files, output, fmt, password=password)
+            await client.send_document(user_id, str(output), file_name=output.name,
+                caption=f"✅ تم فك الأرشيف وإعادة ضغطه بصيغة {fmt.upper()}" + (" مع كلمة مرور جديدة." if password else " بدون كلمة مرور."))
+            await status.edit_text("🎉 تمت العملية بنجاح.", reply_markup=build_keyboard(user_id))
+        except Exception as e:
+            await status.edit_text(f"❌ تعذر إنشاء الأرشيف: `{str(e)[:600]}`", reply_markup=build_keyboard(user_id))
+        finally:
+            shutil.rmtree(extract_dir, ignore_errors=True); output.unlink(missing_ok=True)
+            src = Path(work.get("source", "")); src.unlink(missing_ok=True)
+            users[user_id].pop("unlock_work", None); users[user_id].pop("pending_archive", None); users[user_id]["state"] = None
+        return
+
     if state == "waiting_archive_password":
         password = text.strip()
-        # احذف رسالة كلمة المرور من المحادثة بعد قراءتها لتقليل بقاء السر في سجل الشات.
-        try:
-            await message.delete()
-        except Exception:
-            pass
         arch_info = users[user_id].get("pending_archive")
         if not arch_info:
             users[user_id]["state"] = None
@@ -1460,7 +1482,8 @@ async def handle_text(client, message):
             await message.reply_text("❌ الملف غير موجود. أرسله من جديد.", reply_markup=build_keyboard(user_id))
             return
         users[user_id]["state"] = None
-        status_msg = await message.reply_text("🔐 جاري فك الضغط وإعادة الضغط بدون كلمة مرور...")
+        users[user_id].pop("pending_archive", None)
+        status_msg = await message.reply_text("🔐 جاري فك الضغط بكلمة المرور...")
         await do_extract_and_send(client, user_id, archive_path, arch_info["ext"], status_msg, password=password)
         return
 
@@ -1701,7 +1724,7 @@ async def run_single_download(client, message, channel_c, channel_username, mess
     except Exception as error:
         await status_msg.edit_text(f"❌ خطأ: `{error}`")
 
-PARALLEL_PARTS = 1                      # تقسيم الملف الواحد معطّل؛ التوازي بين الملفات محدود
+PARALLEL_PARTS = 1                      # معطّل — الـ parallel يسبب FloodWait
 PARALLEL_MIN_SIZE = 999 * 1024 * 1024  # لن يُفعَّل عملياً
 CHUNK_SIZE = 512 * 1024                # غير مستخدم
 WRITE_BUFFER_BYTES = 64 * 1024 * 1024  # غير مستخدم
@@ -2052,12 +2075,11 @@ async def download_and_send(client, fetch_client, msg, user_id, folder, status_m
         return True
     return await send_special(client, user_id, msg)
 
-SEND_DELAY = 0.0                # لا نضيف تأخيراً عشوائياً بين الملفات
-DOWNLOAD_AHEAD = 2              # تحميل مسبق محدود
+SEND_DELAY = 1.5                # إيقاع محافظ لتقليل ضغط الطلبات
+DOWNLOAD_AHEAD = 2              # تقليل التحميل المسبق
 
-DOWNLOAD_CONCURRENCY = 2        # ملفان بالتوازي مع احترام FloodWait
-COPY_CONCURRENCY = 1            # النسخ/الإرسال المتسلسل لتقليل ضغط تيليجرام
-DIRECT_SEND_CONCURRENCY = 2
+DOWNLOAD_CONCURRENCY = 1        # عملية تنزيل واحدة في المرة
+COPY_CONCURRENCY = 1            # عملية نسخ واحدة في المرة
 BATCH_SIZE = 10                 # دفعات أصغر لتقليل الضغط
 
 MEDIA_ATTRS = ("document", "video", "photo", "audio", "voice", "animation", "video_note", "sticker")
@@ -2091,6 +2113,9 @@ async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event):
             if m and not getattr(m, "empty", False) and not getattr(m, "service", False)
             and isinstance(getattr(m, "id", None), int) and m.id > 0
         )
+        # تأخير عشوائي بين كل batch لتجنب حظر الحساب
+        if i + BATCH_SIZE < len(ids):
+            await asyncio.sleep(random.uniform(0.5, 1.5))
     return result
 
 @serialize_user_operation
@@ -2164,31 +2189,11 @@ async def run_message_range_download(client, message, first_link, last_link, for
             )
             if stats["current"]:
                 text += f"\n▪️ **الحالي:** `{stats['current']}`"
-            if stats['dl_total']:
-                got = min(stats['dl_total'], stats['dl_done'] + sum(stats['inflight'].values()))
-                samples = stats.setdefault('speed_samples', [])
-                samples.append((now, got))
-                samples[:] = [sample for sample in samples if now - sample[0] <= 10]
-                if got >= stats['dl_total']:
-                    text += (
-                        f"\n⬇️ **التحميل:** `{format_size(got)} / {format_size(stats['dl_total'])}` "
-                        "(اكتمل التنزيل)"
-                    )
-                    if mode == 'direct' and stats['done'] < total:
-                        text += "\n📤 **جاري إرسال الملفات إلى المحادثة...**"
-                else:
-                    first_time, first_bytes = samples[0]
-                    elapsed_window = now - first_time
-                    speed = max(0, got - first_bytes) / elapsed_window if elapsed_window >= 1 else 0
-                    text += (
-                        f"\n⬇️ **التحميل:** `{format_size(got)} / {format_size(stats['dl_total'])}` "
-                        f"({format_size(speed)}/s)"
-                    )
+            if stats["dl_total"]:
+                got = stats["dl_done"] + sum(stats["inflight"].values())
+                el = max(time.time() - stats["t0"], 1)
+                text += f"\n⬇️ **التحميل:** `{format_size(got)} / {format_size(stats['dl_total'])}` ({format_size(got / el)}/s)"
             await safe_edit_text(status_msg, text, cancel_markup)
-
-        # تهيئة عداد السرعة والحجم مرة واحدة قبل بدء أي وضع.
-        stats["t0"] = time.time()
-        stats["dl_total"] = sum((get_media_size(m) or 0) for m in messages if has_media(m))
 
         async def process_zip(msg):
             if cancel_event.is_set():
@@ -2202,6 +2207,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         file_name = get_media_file_name(msg, mid)
                         dest_path = build_original_dest(folder, mid, file_name)
                         sz = get_media_size(msg) or 0
+                        stats["dl_total"] += sz
                         def _cb(cur, tot, _mid=mid):
                             stats["inflight"][_mid] = cur
                         await fast_download(fetch_client, msg, dest_path, progress=_cb)
@@ -2209,6 +2215,8 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         stats["dl_done"] += sz
                         if user_id in users:
                             users[user_id]["files"].append(str(dest_path))
+                        # تأخير عشوائي بشري بين كل تحميل (0.5 ~ 1.1 ثانية)
+                        await asyncio.sleep(0.3 + random.uniform(0.2, 0.8))
                 else:
                     text_content = msg.text or msg.caption or ""
                     if text_content:
@@ -2221,7 +2229,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 stats["failed"] += 1
                 stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
             finally:
-                stats["inflight"].pop(mid, None)
                 stats["done"] += 1
                 await report()
 
@@ -2308,6 +2315,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                     return valid_msgs[i:]
                 stats["done"] += len(chunk)
                 await report()
+                await asyncio.sleep(0.5)
             users[user_id]["ignore_until"] = time.time() + 20
             return []
 
@@ -2361,6 +2369,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                             stats["done"] += 1
                             await asyncio.sleep(pace[0])
                     await report()
+                    await asyncio.sleep(0.5)
             else:
                 async def process_direct(msg):
                     if cancel_event.is_set():
@@ -2369,11 +2378,10 @@ async def run_message_range_download(client, message, first_link, last_link, for
                     try:
                         if not has_media(msg):
                             text = msg.text or msg.caption
-                            async with send_sem:
-                                if text:
-                                    await with_flood(lambda: send_text_safe(client, user_id, text))
-                                else:
-                                    await with_flood(lambda: send_special(client, user_id, msg))
+                            if text:
+                                await with_flood(lambda: send_text_safe(client, user_id, text))
+                            else:
+                                await with_flood(lambda: send_special(client, user_id, msg))
                         else:
                             async with dl_sem:
                                 if cancel_event.is_set():
@@ -2390,16 +2398,16 @@ async def run_message_range_download(client, message, first_link, last_link, for
                                 stats["dl_done"] += get_media_size(msg) or 0
                                 path = res or str(dest)
                                 # إرسال مع تقسيم تلقائي لو الملف أكبر من 2 GB
-                                async with send_sem:
-                                    await with_flood(lambda: asyncio.wait_for(
-                                        send_file_with_split(client, user_id, path, file_name, msg, status_msg=None),
-                                        ITEM_TIMEOUT
-                                    ))
+                                await with_flood(lambda: asyncio.wait_for(
+                                    send_file_with_split(client, user_id, path, file_name, msg, status_msg=None),
+                                    ITEM_TIMEOUT
+                                ))
+                        # تأخير عشوائي بشري بين كل إرسال (0.5 ~ 1.5 ثانية)
+                        await asyncio.sleep(pace[0] + random.uniform(0.3, 1.0))
                     except Exception as e:
                         stats["failed"] += 1
                         stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
                     finally:
-                        stats["inflight"].pop(msg.id, None)
                         if path:
                             Path(path).unlink(missing_ok=True)
                             try:
@@ -2412,7 +2420,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 if rest:
                     stats["dl_total"] = sum((get_media_size(m) or 0) for m in rest if has_media(m))
                     stats["t0"] = time.time()
-                    send_sem = asyncio.Semaphore(DIRECT_SEND_CONCURRENCY)
 
                     async def ticker():
                         while True:
@@ -2421,12 +2428,10 @@ async def run_message_range_download(client, message, first_link, last_link, for
 
                     ticker_task = asyncio.create_task(ticker())
                     try:
-                        # ابدأ مهمتين في نفس الوقت؛ التنزيل والإرسال محدودان بالتوازي الآمن.
-                        for offset in range(0, len(rest), DOWNLOAD_CONCURRENCY):
+                        for direct_msg in rest:
                             if cancel_event.is_set():
                                 break
-                            batch = rest[offset:offset + DOWNLOAD_CONCURRENCY]
-                            await asyncio.gather(*(process_direct(m) for m in batch))
+                            await process_direct(direct_msg)
                     finally:
                         ticker_task.cancel()
 
@@ -2540,8 +2545,9 @@ async def receive_archive_file(client, message):
     if user_id not in users:
         users[user_id] = {"files": [], "zip_name": "files", "state": None, "auth": {}, "mode": "zip"}
 
-    # إذا كان المستخدم في حالة انتظار باسورد الأرشيف، تجاهل المستند
-    if users[user_id].get("state") == "waiting_archive_password":
+    # لا تستبدل الأرشيف الحالي أثناء انتظار كلمة المرور.
+    if users[user_id].get("state") in {"waiting_archive_password", "waiting_unlock_archive_password"}:
+        await message.reply_text("⏳ أرسل كلمة المرور أولاً أو ألغِ العملية قبل رفع ملف آخر.")
         return
 
     document = message.document
@@ -2563,6 +2569,15 @@ async def receive_archive_file(client, message):
         progress_dl.cleanup()
 
         users[user_id]["pending_archive"] = {"path": str(archive_path), "ext": ext, "name": file_name}
+
+        if users[user_id].get("state") == "waiting_unlock_archive":
+            users[user_id]["state"] = "waiting_unlock_archive_password"
+            await status_msg.edit_text(
+                f"✅ تم استلام الملف: `{file_name}`\n\n"
+                "🔑 ابعت كلمة المرور، أو ابعت `/skip` لو الملف من غير باسورد.\n"
+                "هيوصلك أرشيف 7z جديد بدون كلمة مرور."
+            )
+            return
 
         # تحقق هل يحتاج باسورد
         needs_pwd = await asyncio.to_thread(archive_needs_password, archive_path, ext)
@@ -2587,83 +2602,41 @@ async def receive_archive_file(client, message):
     except Exception as error:
         await status_msg.edit_text(f"❌ فشل تحميل الملف:\n`{error}`")
 
-def create_unlocked_7z(source_dir, out_path):
-    """إنشاء أرشيف 7z جديد بدون كلمة مرور مع الحفاظ على المجلدات الداخلية."""
-    if not PY7ZR_OK:
-        raise RuntimeError("مكتبة py7zr غير مثبتة. أضف py7zr إلى requirements.txt")
-    source_dir = Path(source_dir)
-    out_path = Path(out_path)
-    files = [p for p in source_dir.rglob("*") if p.is_file()]
-    with py7zr.SevenZipFile(out_path, mode="w") as sz:
-        for file_path in files:
-            sz.write(file_path, arcname=file_path.relative_to(source_dir).as_posix())
-    return len(files)
-
-
 async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, password=None):
-    """فك الأرشيف ثم إعادة ضغطه في 7z بدون كلمة مرور وإرساله."""
+    """فك الضغط وأرسل الملفات — مشترك بين الـ callback والـ text handler"""
     archive_path = Path(archive_path)
-    extract_dir = archive_path.parent / f"extracted_{user_id}"
-    output_path = archive_path.parent / f"{archive_path.stem}_unlocked.7z"
+    extract_dir = archive_path.parent / "extracted"
     ext_label = ext.upper().lstrip(".")
     try:
-        shutil.rmtree(extract_dir, ignore_errors=True)
-        output_path.unlink(missing_ok=True)
         await status_msg.edit_text(f"⏳ جاري فك ضغط {ext_label}...")
         await extract_archive(archive_path, extract_dir, ext, password=password)
         extracted_files = [p for p in extract_dir.rglob("*") if p.is_file()]
         if not extracted_files:
-            await status_msg.edit_text("⚠️ الأرشيف فارغ أو لا يحتوي على ملفات.", reply_markup=build_keyboard(user_id))
-            return False
-
-        await status_msg.edit_text(
-            f"🗜️ تم استخراج `{len(extracted_files)}` ملف.\n"
-            "⏳ جاري إعادة ضغطها بصيغة 7z بدون كلمة مرور..."
-        )
-        await asyncio.to_thread(create_unlocked_7z, extract_dir, output_path)
-        out_size = output_path.stat().st_size
-        await status_msg.edit_text(
-            "📤 جاري إرسال الأرشيف الجديد بدون كلمة مرور...\n"
-            f"📦 الحجم: `{format_size(out_size)}`"
-        )
-        await client.send_document(
-            chat_id=user_id,
-            document=str(output_path),
-            file_name=output_path.name,
-            caption="✅ تم فك الحماية وإعادة ضغط المحتويات بصيغة 7z بدون كلمة مرور."
-        )
-
-        users[user_id]["state"] = None
-        users[user_id].pop("pending_archive", None)
-        users[user_id].pop("archive_password", None)
+            await status_msg.edit_text("⚠️ الأرشيف فارغ أو فشل استخراج الملفات.", reply_markup=build_keyboard(user_id))
+            return
+        await status_msg.edit_text(f"📤 جاري إرسال `{len(extracted_files)}` ملف...")
+        sent = 0
+        for file_path in extracted_files:
+            try:
+                await client.send_document(
+                    chat_id=user_id,
+                    document=str(file_path),
+                    file_name=file_path.name,
+                    caption=f"📄 `{file_path.name}`"
+                )
+                sent += 1
+            except Exception:
+                pass
+        shutil.rmtree(extract_dir, ignore_errors=True)
         archive_path.unlink(missing_ok=True)
-        output_path.unlink(missing_ok=True)
-        await status_msg.edit_text(
-            f"✅ اكتملت العملية!\n📁 الملفات داخل الأرشيف: `{len(extracted_files)}`\n"
-            "🗜️ الصيغة: `7z`\n🔓 الحماية: بدون كلمة مرور",
-            reply_markup=build_keyboard(user_id)
-        )
-        return True
-    except Exception as error:
-        err_str = str(error).lower()
-        password_error = any(token in err_str for token in (
-            "password", "bad password", "wrong password", "crc-32", "encrypted", "wrong pass"
-        ))
-        if password_error:
-            users[user_id]["state"] = "waiting_archive_password"
-            # الاحتفاظ ببيانات الأرشيف يسمح بإعادة إدخال كلمة المرور دون رفعه مرة أخرى.
-            users[user_id]["pending_archive"] = {
-                "path": str(archive_path), "ext": ext, "name": archive_path.name
-            }
+        await status_msg.edit_text(f"✅ تم فك الضغط وإرسال `{sent}` ملف.", reply_markup=build_keyboard(user_id))
+    except (RuntimeError, zipfile.BadZipFile, Exception) as error:
+        err_str = str(error)
+        if "password" in err_str.lower() or "bad password" in err_str.lower() or "Bad CRC-32" in err_str:
             await status_msg.edit_text("❌ كلمة المرور غير صحيحة. أرسل كلمة المرور الصحيحة:")
+            users[user_id]["state"] = "waiting_archive_password"
         else:
-            users[user_id]["state"] = None
-            await status_msg.edit_text(
-                f"❌ فشل فك الضغط أو إعادة الضغط:\n`{error}`",
-                reply_markup=build_keyboard(user_id)
-            )
-        return False
-    finally:
+            await status_msg.edit_text(f"❌ خطأ فك الضغط:\n`{error}`", reply_markup=build_keyboard(user_id))
         shutil.rmtree(extract_dir, ignore_errors=True)
 
 @bot.on_callback_query(filters.regex("^unzip_file$"))
@@ -3860,28 +3833,8 @@ if __name__ == "__main__":
     print("🚀 Turbo Telegram Multi-Mode Bot Running...")
     print("================================")
 
-    async def start_bot_with_floodwait():
-        try:
-            return await bot.start()
-        except FloodWait as e:
-            wait_seconds = max(1, int(getattr(e, "value", 1))) + 1
-            print(
-                f"⏳ Telegram FloodWait أثناء تسجيل دخول البوت: "
-                f"{wait_seconds} ثانية. سيتم الانتظار ثم محاولة واحدة فقط."
-            )
-            await asyncio.sleep(wait_seconds)
-            try:
-                return await bot.start()
-            except FloodWait as repeated:
-                repeated_wait = max(1, int(getattr(repeated, "value", 1)))
-                print(
-                    f"❌ Telegram ما زال يفرض FloodWait ({repeated_wait} ثانية) "
-                    "بعد الانتظار. إيقاف التشغيل لتجنب تكرار طلبات المصادقة."
-                )
-                raise
-
     async def main():
-        await start_bot_with_floodwait()
+        await bot.start()
         await bot.set_bot_commands([
             BotCommand("start",         "🏠 البدء"),
             BotCommand("menu",          "📋 القائمة الرئيسية"),
