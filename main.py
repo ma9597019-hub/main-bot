@@ -90,7 +90,7 @@ SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 # New user-account logins are paused by default while Telegram account freezes
 # are investigated. Existing authorized sessions continue to work, including
 # access to private channels the account is already allowed to view.
-ALLOW_NEW_USER_LOGINS = os.getenv("ALLOW_NEW_USER_LOGINS", "0").strip().lower() in {"1", "true", "yes", "on"}
+ALLOW_NEW_USER_LOGINS = os.getenv("ALLOW_NEW_USER_LOGINS", "1").strip().lower() in {"1", "true", "yes", "on"}
 
 users = {}
 user_clients = {}
