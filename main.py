@@ -490,6 +490,8 @@ def build_keyboard(user_id):
 
         # سحب متعدد — ثم ضغط (يختار الصيغة)
         [InlineKeyboardButton("🗜️ سحب متعدد ثم ضغط...", callback_data="multi_compress_pick")],
+        [InlineKeyboardButton("🔓 سحب متعدد + فك حماية الأرشيف", callback_data="multi_repack_start")],
+        [InlineKeyboardButton("🔓 سحب منفرد + فك حماية الأرشيف", callback_data="single_repack_start")],
 
         # ── قسم: الضغط / فك الضغط ───────────────────
         [InlineKeyboardButton("━━━━  🗜️ الضغط  ━━━━", callback_data="noop")],
@@ -587,6 +589,22 @@ async def single_dl_help_callback(client, callback_query):
         f"{'📦 الملف سيُضاف لقائمة الضغط — اضغط «تنفيذ الضغط» بعدها.' if mode == 'zip' else '⚡ سيُرسل لك مباشرة في الشات.'}"
     )
 
+# ── سحب رسالة واحدة + فك حماية الأرشيف ───────────────────
+@bot.on_callback_query(filters.regex(r"^single_repack_start$"))
+async def single_repack_start_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    users[user_id]["state"] = "waiting_single_repack"
+    users[user_id]["mode"] = "zip"
+    users[user_id]["auto_repack_download"] = True
+    await callback_query.answer()
+    await callback_query.message.reply_text(
+        "🔓 **السحب المنفرد + فك حماية الأرشيف**\\n\\n"
+        "أرسل رابط رسالة واحدة تحتوي على ملف ZIP أو RAR أو 7z.\\n"
+        "سيتم تنزيل الأرشيف، وطلب كلمة المرور إذا كان محمياً، ثم فكّه وإعادة ضغط محتوياته في ZIP بدون كلمة مرور وإرساله لك.\\n\\n"
+        "❌ للإلغاء: /cancel"
+    )
+
 # ── سحب متعدد مباشر ──────────────────────────────────────
 @bot.on_callback_query(filters.regex("^multi_direct_start$"))
 async def multi_direct_start_callback(client, callback_query):
@@ -605,6 +623,22 @@ async def multi_direct_start_callback(client, callback_query):
     )
 
 # ── سحب متعدد ثم ضغط — اختيار الصيغة ───────────────────
+@bot.on_callback_query(filters.regex("^multi_repack_start$"))
+async def multi_repack_start_callback(client, callback_query):
+    user_id = callback_query.from_user.id
+    ensure_user(user_id)
+    users[user_id]["state"] = "waiting_multi_repack"
+    users[user_id]["mode"] = "zip"
+    users[user_id]["auto_repack_download"] = True
+    await callback_query.answer()
+    await callback_query.message.reply_text(
+        "🔓 **السحب المتعدد + فك حماية الأرشيف**\n\n"
+        "أرسل رابط أول رسالة ورابط آخر رسالة في نفس الرسالة.\n"
+        "سيتم تنزيل الملفات، وإذا وُجد أرشيف ZIP/RAR/7z واحد فسيطلب كلمة مروره عند الحاجة، "
+        "ثم يفكّه ويعيد ضغط محتوياته في ZIP بدون كلمة مرور ويرسله لك.\n\n"
+        "⚠️ يجب أن يحتوي النطاق على أرشيف واحد فقط. للإلغاء أرسل /cancel."
+    )
+
 @bot.on_callback_query(filters.regex("^multi_compress_pick$"))
 async def multi_compress_pick_callback(client, callback_query):
     await callback_query.answer()
@@ -1397,6 +1431,17 @@ async def handle_text(client, message):
             await status_msg.edit_text(f"❌ خطأ: `{e}`\n\nاضغط تسجيل الدخول وحاول من جديد.")
         return
 
+    if state == "waiting_multi_repack_password":
+        pending = users[user_id].get("pending_multi_repack")
+        if not pending or not Path(pending.get("path", "")).is_file():
+            users[user_id]["state"] = None
+            users[user_id].pop("pending_multi_repack", None)
+            await message.reply_text("⚠️ ملف الأرشيف غير موجود. ابدأ العملية من جديد.", reply_markup=build_keyboard(user_id))
+            return
+        users[user_id]["state"] = None
+        await finish_multi_repack(client, user_id, pending["path"], pending["ext"], text.strip(), message)
+        return
+
     if state == "waiting_archive_password":
         password = text.strip()
         arch_info = users[user_id].get("pending_archive")
@@ -1451,6 +1496,28 @@ async def handle_text(client, message):
         data["password"] = text
         users[user_id]["state"] = None
         await message.reply_text("🔐 تم تعيين كلمة المرور. اضغط زر إنشاء وإرسال الأرشيف.")
+        return
+
+    if state == "waiting_single_repack":
+        links, _requested_mode = parse_multi_args(text)
+        if not links:
+            await message.reply_text("⚠️ أرسل رابط رسالة واحدة صحيحاً تحتوي على أرشيف ZIP أو RAR أو 7z. أو /cancel للإلغاء.")
+            return
+        users[user_id]["state"] = None
+        users[user_id]["auto_repack_download"] = True
+        users[user_id]["mode"] = "zip"
+        await run_message_range_download(client, message, links[0], links[0], force_mode="zip")
+        return
+
+    if state == "waiting_multi_repack":
+        links, _requested_mode = parse_multi_args(text)
+        if len(links) < 2:
+            await message.reply_text("⚠️ أرسل رابطين: الأول والأخير في نفس الرسالة. أو /cancel للإلغاء.")
+            return
+        users[user_id]["state"] = None
+        users[user_id]["auto_repack_download"] = True
+        users[user_id]["mode"] = "zip"
+        await run_message_range_download(client, message, links[0], links[-1], force_mode="zip")
         return
 
     if state == "waiting_multi":
@@ -2143,6 +2210,7 @@ async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event):
 @serialize_user_operation
 async def run_message_range_download(client, message, first_link, last_link, force_mode=None, user_id_override=None):
     user_id = user_id_override or message.from_user.id
+    auto_repack_existing = set(users.get(user_id, {}).get("files", [])) if users.get(user_id, {}).get("auto_repack_download") else set()
     # استخدم الوضع المحدد أو وضع المستخدم الحالي (مش hardcode على direct)
     mode = force_mode or users.get(user_id, {}).get("mode", "direct")
     first = parse_telegram_link(first_link)
@@ -2472,6 +2540,34 @@ async def run_message_range_download(client, message, first_link, last_link, for
         if cancel_event.is_set():
             await safe_edit_text(status_msg, "❌ تم إلغاء السحب.", build_keyboard(user_id))
         else:
+            auto_repack = bool(users.get(user_id, {}).pop("auto_repack_download", False))
+            if auto_repack:
+                downloaded = [
+                    Path(x) for x in users.get(user_id, {}).get("files", [])
+                    if Path(x).is_file() and str(x) not in auto_repack_existing
+                ]
+                archives = [x for x in downloaded if detect_archive_type(x.name)]
+                if len(archives) != 1:
+                    await safe_edit_text(status_msg,
+                        "⚠️ اكتمل السحب، لكن يلزم وجود أرشيف واحد فقط داخل الرسائل. "
+                        f"تم العثور على {len(archives)} أرشيف. الملفات التي تم تنزيلها ما زالت محفوظة.",
+                        build_keyboard(user_id))
+                else:
+                    archive = archives[0]
+                    ext = detect_archive_type(archive.name)
+                    try:
+                        needs_pwd = await asyncio.to_thread(archive_needs_password, archive, ext)
+                    except Exception:
+                        needs_pwd = False
+                    if needs_pwd:
+                        users[user_id]["pending_multi_repack"] = {"path": str(archive), "ext": ext}
+                        users[user_id]["state"] = "waiting_multi_repack_password"
+                        await safe_edit_text(status_msg,
+                            f"🔐 تم تنزيل الأرشيف `{archive.name}` وهو محمي. أرسل كلمة المرور لفكّه وإعادة ضغطه بدون كلمة مرور.",
+                            build_keyboard(user_id))
+                    else:
+                        await finish_multi_repack(client, user_id, str(archive), ext, None, message)
+                return
             failed_txt = ""
             if stats["failed"]:
                 failed_txt = f"\n⚠️ فشل: {stats['failed']}\n🔎 آخر خطأ: `{stats['last_error']}`"
@@ -2719,6 +2815,30 @@ async def receive_archive_file(client, message):
         await status_msg.edit_text(f"❌ فشل تحميل الملف:\n`{error}`")
     finally:
         progress_dl.cleanup()
+
+async def finish_multi_repack(client, user_id, archive_path, ext, password, reply_to):
+    """Extract the downloaded source archive and send its contents in an unprotected ZIP."""
+    archive_path = Path(archive_path)
+    work_dir = archive_path.parent / f"multi_repack_{user_id}_{int(time.time())}"
+    out_path = archive_path.parent / f"{archive_path.stem}_unlocked.zip"
+    status = await reply_to.reply_text("⏳ جاري فك الأرشيف وتجهيز ZIP بدون كلمة مرور...")
+    try:
+        await extract_archive(archive_path, work_dir, ext, password=password)
+        files = [x for x in work_dir.rglob("*") if x.is_file()]
+        if not files:
+            raise RuntimeError("الأرشيف فارغ أو لم يتم استخراج ملفات منه.")
+        await create_archive([str(x) for x in files], out_path, "zip", password=None)
+        await client.send_document(user_id, str(out_path), file_name=out_path.name,
+            caption=f"✅ تم فك الأرشيف وإعادة ضغط محتوياته بدون كلمة مرور\n📦 {out_path.name}")
+        # لا نحذف ملفات السحب الأصلية؛ نحذف فقط مجلد العمل والنسخة المؤقتة بعد نجاح الإرسال.
+        users[user_id].pop("pending_multi_repack", None)
+        users[user_id]["state"] = None
+        await status.edit_text("✅ تم إرسال الأرشيف الجديد بدون كلمة مرور.", reply_markup=build_keyboard(user_id))
+    except Exception as error:
+        await status.edit_text(f"❌ تعذر فك/إعادة ضغط الأرشيف: `{str(error)[:700]}`\nتأكد من كلمة المرور وصيغة الملف.", reply_markup=build_keyboard(user_id))
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        out_path.unlink(missing_ok=True)
 
 async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, password=None):
     """يفك الأرشيف ثم يتيح إعادة ضغطه مع الاحتفاظ بالاسم الأصلي افتراضياً."""
