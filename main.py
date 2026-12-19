@@ -774,11 +774,19 @@ def ensure_user(user_id):
 
 @bot.on_message(filters.command("start") & filters.private)
 async def start_command(client, message):
+    user_id = message.from_user.id
+    ensure_user(user_id)
+    # /start ينهي انتظار إدخال روابط العملية السابقة فقط، ولا يغيّر وضع السحب الذي اختاره المستخدم.
+    users[user_id]["state"] = None
     await message.reply_text("👇 زر القائمة موجود تحت في أي وقت.", reply_markup=reply_menu_keyboard())
     await show_start_message(client, message.chat.id, message.from_user.first_name)
 
 @bot.on_message((filters.command("menu") | filters.regex(f"^{MENU_BUTTON_TEXT}$")) & filters.private)
 async def menu_command(client, message):
+    user_id = message.from_user.id
+    ensure_user(user_id)
+    # فتح القائمة لا يعيد وضع ZIP تلقائياً ولا يترك المستخدم عالقاً في خطوة قديمة.
+    users[user_id]["state"] = None
     await show_start_message(client, message.chat.id, message.from_user.first_name)
 
 @bot.on_message(filters.command("mode") & filters.private)
@@ -1010,7 +1018,13 @@ async def multi_command(client, message):
     links, mode = parse_multi_args(message.text or "")
     if len(links) >= 2:
         users[user_id]["state"] = None
-        await run_message_range_download(client, message, links[0], links[-1])
+        # لو المستخدم كتب /multi ... direct أو zip، احترم اختياره؛ وإلا استخدم الوضع المحدد من القائمة.
+        if mode:
+            users[user_id]["mode"] = mode
+        await run_message_range_download(
+            client, message, links[0], links[-1],
+            force_mode=mode or users[user_id].get("mode", "zip")
+        )
         return
     users[user_id]["state"] = "waiting_multi"
     await message.reply_text(MULTI_USAGE)
@@ -1440,16 +1454,21 @@ async def handle_text(client, message):
         return
 
     if state == "waiting_multi":
-        links, mode = parse_multi_args(text)
+        links, requested_mode = parse_multi_args(text)
         if len(links) >= 2:
             users[user_id]["state"] = None
-            await run_message_range_download(client, message, links[0], links[-1])
+            # الوضع الصريح داخل الرسالة له الأولوية، ثم اختيار المستخدم الحالي من أزرار القائمة.
+            selected_mode = requested_mode or users[user_id].get("mode", "zip")
+            users[user_id]["mode"] = selected_mode
+            await run_message_range_download(
+                client, message, links[0], links[-1], force_mode=selected_mode
+            )
         else:
             await message.reply_text("⚠️ لازم رابطين (الأول والأخير) في نفس الرسالة. أو /cancel للإلغاء.")
         return
 
     if state == "waiting_multi_execute":
-        links, _ = parse_multi_args(text)
+        links, requested_mode = parse_multi_args(text)
         if len(links) < 2:
             await message.reply_text("⚠️ لازم رابطين (الأول والأخير). أو /cancel للإلغاء.")
             return
@@ -1458,11 +1477,14 @@ async def handle_text(client, message):
         links_encoded = base64.b64encode(f"{links[0]}|||{links[-1]}".encode()).decode()
         # لو الروابط طويلة جداً، اشتغل مباشرة بالوضع الحالي
         if len(links_encoded) > 50:
-            cur_mode = users[user_id].get("mode", "zip")
+            cur_mode = requested_mode or users[user_id].get("mode", "zip")
+            users[user_id]["mode"] = cur_mode
             await message.reply_text(
                 f"🚀 جاري السحب بوضع **{'📦 ZIP' if cur_mode == 'zip' else '⚡ مباشر'}**..."
             )
-            await run_message_range_download(client, message, links[0], links[-1])
+            await run_message_range_download(
+                client, message, links[0], links[-1], force_mode=cur_mode
+            )
             return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("📦 ضغط ZIP", callback_data=f"multi_exec_zip_{links_encoded}"),
@@ -3073,8 +3095,15 @@ async def clear_callback(client, callback_query):
 async def restart_callback(client, callback_query):
     actual_user_id = callback_query.from_user.id
     clean_user_folder(actual_user_id)
-    if actual_user_id in users: users[actual_user_id] = {"files": [], "zip_name": "files", "state": None, "auth": {}, "mode": "zip"}
-    await callback_query.answer("🔄 تم التحديث.")
+    # إعادة البدء تمسح الملفات والحالة المؤقتة فقط، وتحافظ على وضع السحب الذي اختاره المستخدم.
+    previous = users.get(actual_user_id, {})
+    selected_mode = previous.get("mode", "zip")
+    selected_fmt = previous.get("compress_fmt")
+    users[actual_user_id] = {
+        "files": [], "zip_name": "files", "state": None, "auth": {},
+        "mode": selected_mode, "compress_fmt": selected_fmt
+    }
+    await callback_query.answer("🔄 تم التحديث مع الاحتفاظ بوضع السحب المختار.")
     await show_start_message(client, actual_user_id, callback_query.from_user.first_name)
 
 # ══════════════════════════════════════════════
