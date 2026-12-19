@@ -124,6 +124,7 @@ def serialize_user_operation(fn):
 MAX_ZIP_SIZE_BYTES = 20 * 1024 * 1024 * 1024  # 20 GB للضغط
 MAX_DOWNLOAD_SIZE_BYTES = 5 * 1024 * 1024 * 1024  # 5 GB للسحب المباشر
 MAX_UPLOAD_PART_BYTES = 1900 * 1024 * 1024  # 1.9 GB الحد الأقصى لكل جزء مرفوع (أقل من حد تيليجرام 2000 MiB)
+REPACK_MAX_PART_BYTES = 2_000_000_000  # حد أجزاء أرشيف فك الحماية: 2 GB بالضبط
 
 def format_size(size):
     if size == 0:
@@ -2917,21 +2918,80 @@ async def repack_execute_callback(client, callback_query):
     if fmt == "rar" and password:
         await callback_query.message.reply_text("⚠️ كلمة المرور غير متاحة لإنشاء RAR هنا. اختر ZIP أو 7z أو أزل كلمة المرور.")
         return
+
     out_path = Path(data["dir"]).parent / f"{name}.{fmt}"
     status = await callback_query.message.reply_text("🗜️ جاري إنشاء الأرشيف الجديد...")
+    parts = []
     try:
+        # هذا المسار مشترك بين السحب المنفرد والمتعدد + فك الحماية.
+        # التقسيم يحدث بعد إنشاء الأرشيف النهائي، ولا يغيّر مسارات السحب العادي.
         await create_archive(data["files"], out_path, fmt, password=password)
-        await client.send_document(user_id, str(out_path), file_name=out_path.name, caption=f"✅ تم فك الضغط وإعادة الضغط بصيغة {fmt.upper()}\n📦 {out_path.name}")
+        final_size = out_path.stat().st_size
+
+        if final_size <= REPACK_MAX_PART_BYTES:
+            await client.send_document(
+                user_id,
+                str(out_path),
+                file_name=out_path.name,
+                caption=f"✅ تم فك الضغط وإعادة الضغط بصيغة {fmt.upper()}\n📦 {out_path.name}\n📊 {format_size(final_size)}"
+            )
+            part_count = 1
+        else:
+            await status.edit_text(
+                f"✂️ حجم الأرشيف النهائي {format_size(final_size)}، أكبر من 2 GB.\n"
+                "جاري تقسيمه إلى أجزاء لا يتجاوز كل جزء 2 GB..."
+            )
+            parts = await asyncio.to_thread(split_file, out_path, REPACK_MAX_PART_BYTES)
+            part_count = len(parts)
+
+            for index, part_path in enumerate(parts, 1):
+                part_size = part_path.stat().st_size
+                await client.send_document(
+                    chat_id=user_id,
+                    document=str(part_path),
+                    file_name=part_path.name,
+                    caption=(
+                        f"📦 **{out_path.name}**\n"
+                        f"🧩 الجزء **{index}/{part_count}**\n"
+                        f"📊 الحجم: `{format_size(part_size)}`\n"
+                        "احتفظ بكل الأجزاء في نفس المجلد لإعادة تجميع الأرشيف."
+                    )
+                )
+
+            # ضم الأجزاء بالترتيب يعيد الملف الأصلي حرفياً.
+            ordered_names = [part.name for part in parts]
+            copy_expression = "+".join(f'"{item}"' for item in ordered_names)
+            windows_command = f'copy /b {copy_expression} "{out_path.name}"'
+            linux_command = "cat " + " ".join(f'"{item}"' for item in ordered_names) + f' > "{out_path.name}"'
+            await client.send_message(
+                user_id,
+                "✅ تم إرسال كل أجزاء الأرشيف. لإعادة تجميعه بعد تنزيل الأجزاء كلها في مجلد واحد:\n\n"
+                "**Windows (CMD):**\n"
+                f'`{windows_command}`\n\n'
+                "**Linux / macOS:**\n"
+                f'`{linux_command}`\n\n'
+                "بعد التجميع سيظهر الملف الأصلي بنفس الصيغة والاسم، ويمكنك فتحه بشكل طبيعي."
+            )
+
         shutil.rmtree(data["dir"], ignore_errors=True)
         source_path = Path(data.get("source", ""))
         if str(source_path) not in ("", "."):
             source_path.unlink(missing_ok=True)
+        for part_path in parts:
+            part_path.unlink(missing_ok=True)
         out_path.unlink(missing_ok=True)
         users[user_id].pop("pending_repack", None)
         users[user_id]["state"] = None
-        await status.edit_text("✅ تم إنشاء الأرشيف وإرساله بالاسم المطلوب.", reply_markup=build_keyboard(user_id))
+        await status.edit_text(
+            f"✅ تم إنشاء الأرشيف وإرساله بنجاح.\n📦 الصيغة: {fmt.upper()}\n🧩 عدد الملفات المرسلة: {part_count}",
+            reply_markup=build_keyboard(user_id)
+        )
     except Exception as error:
-        await status.edit_text(f"❌ فشل إنشاء الأرشيف: `{error}`\nيمكنك اختيار صيغة أخرى والمحاولة.")
+        # عند فشل رفع أي جزء نحتفظ بالأرشيف والأجزاء والملفات المستخرجة لإعادة المحاولة.
+        await status.edit_text(
+            f"❌ فشل إنشاء أو إرسال الأرشيف: `{error}`\n"
+            "احتفظت بالملفات المؤقتة حتى لا تفقد البيانات. يمكنك المحاولة مرة أخرى."
+        )
 
 @bot.on_callback_query(filters.regex(r"^repack_cancel$"))
 async def repack_cancel_callback(client, callback_query):
