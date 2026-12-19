@@ -2817,28 +2817,11 @@ async def receive_archive_file(client, message):
         progress_dl.cleanup()
 
 async def finish_multi_repack(client, user_id, archive_path, ext, password, reply_to):
-    """Extract the downloaded source archive and send its contents in an unprotected ZIP."""
+    """بعد السحب المتعدد، افتح نفس شاشة اختيار الصيغة والاسم المستخدمة في السحب المنفرد."""
     archive_path = Path(archive_path)
-    work_dir = archive_path.parent / f"multi_repack_{user_id}_{int(time.time())}"
-    out_path = archive_path.parent / f"{archive_path.stem}_unlocked.zip"
-    status = await reply_to.reply_text("⏳ جاري فك الأرشيف وتجهيز ZIP بدون كلمة مرور...")
-    try:
-        await extract_archive(archive_path, work_dir, ext, password=password)
-        files = [x for x in work_dir.rglob("*") if x.is_file()]
-        if not files:
-            raise RuntimeError("الأرشيف فارغ أو لم يتم استخراج ملفات منه.")
-        await create_archive([str(x) for x in files], out_path, "zip", password=None)
-        await client.send_document(user_id, str(out_path), file_name=out_path.name,
-            caption=f"✅ تم فك الأرشيف وإعادة ضغط محتوياته بدون كلمة مرور\n📦 {out_path.name}")
-        # لا نحذف ملفات السحب الأصلية؛ نحذف فقط مجلد العمل والنسخة المؤقتة بعد نجاح الإرسال.
-        users[user_id].pop("pending_multi_repack", None)
-        users[user_id]["state"] = None
-        await status.edit_text("✅ تم إرسال الأرشيف الجديد بدون كلمة مرور.", reply_markup=build_keyboard(user_id))
-    except Exception as error:
-        await status.edit_text(f"❌ تعذر فك/إعادة ضغط الأرشيف: `{str(error)[:700]}`\nتأكد من كلمة المرور وصيغة الملف.", reply_markup=build_keyboard(user_id))
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-        out_path.unlink(missing_ok=True)
+    status = await reply_to.reply_text("⏳ جاري فك الأرشيف...")
+    users[user_id].pop("pending_multi_repack", None)
+    await do_extract_and_send(client, user_id, archive_path, ext, status, password=password)
 
 async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, password=None):
     """يفك الأرشيف ثم يتيح إعادة ضغطه مع الاحتفاظ بالاسم الأصلي افتراضياً."""
@@ -2940,9 +2923,10 @@ async def repack_execute_callback(client, callback_query):
         await create_archive(data["files"], out_path, fmt, password=password)
         await client.send_document(user_id, str(out_path), file_name=out_path.name, caption=f"✅ تم فك الضغط وإعادة الضغط بصيغة {fmt.upper()}\n📦 {out_path.name}")
         shutil.rmtree(data["dir"], ignore_errors=True)
-        Path(data.get("source", "")).unlink(missing_ok=True)
+        source_path = Path(data.get("source", ""))
+        if str(source_path) not in ("", "."):
+            source_path.unlink(missing_ok=True)
         out_path.unlink(missing_ok=True)
-        shutil.rmtree(Path(data["source"]).parent, ignore_errors=True)
         users[user_id].pop("pending_repack", None)
         users[user_id]["state"] = None
         await status.edit_text("✅ تم إنشاء الأرشيف وإرساله بالاسم المطلوب.", reply_markup=build_keyboard(user_id))
@@ -2957,9 +2941,8 @@ async def repack_cancel_callback(client, callback_query):
     if data:
         shutil.rmtree(data.get("dir", ""), ignore_errors=True)
         source_path = Path(data.get("source", ""))
-        source_path.unlink(missing_ok=True)
         if str(source_path) not in ("", "."):
-            shutil.rmtree(source_path.parent, ignore_errors=True)
+            source_path.unlink(missing_ok=True)
     await callback_query.answer("تم إلغاء العملية.")
     await callback_query.message.reply_text("تم إلغاء إعادة الضغط.", reply_markup=build_keyboard(user_id))
 
