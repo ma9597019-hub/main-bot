@@ -3705,6 +3705,23 @@ async def embed_thumbnail(video_path: Path, thumb_path: Path, out_path: Path) ->
     except Exception:
         return False
 
+_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".webm", ".avi", ".ts", ".3gp"}
+_MIME_TO_EXT = {
+    "video/mp4": ".mp4", "video/x-matroska": ".mkv", "video/quicktime": ".mov",
+    "video/webm": ".webm", "video/x-msvideo": ".avi", "video/mp2t": ".ts", "video/3gpp": ".3gp",
+}
+
+def _video_name_with_ext(message, file_name):
+    """فيديوهات تيليجرام كثيراً بلا اسم ملف (file_123)، وffmpeg لا يستطيع اختيار صيغة الإخراج بدون امتداد."""
+    if Path(file_name).suffix.lower() in _VIDEO_EXTS:
+        return file_name
+    mime = ""
+    if message.video and getattr(message.video, "mime_type", None):
+        mime = message.video.mime_type
+    elif message.document and message.document.mime_type:
+        mime = message.document.mime_type
+    return file_name + _MIME_TO_EXT.get(mime, ".mp4")
+
 LAST_FFMPEG_ERROR = ""
 
 async def _run_ffmpeg(*args) -> bool:
@@ -3833,7 +3850,7 @@ async def receive_video_unified(client, message):
             return
 
         folder = get_user_folder(user_id)
-        file_name = get_media_file_name(message, message.id)
+        file_name = _video_name_with_ext(message, get_media_file_name(message, message.id))
         dest = folder / file_name
         status_msg = await message.reply_text("⬇️ جاري تحميل الفيديو...")
         task_id = f"{user_id}_thumbvid_{int(time.time())}"
@@ -3863,7 +3880,7 @@ async def receive_video_unified(client, message):
             return
 
         folder = get_user_folder(user_id)
-        file_name = get_media_file_name(message, message.id)
+        file_name = _video_name_with_ext(message, get_media_file_name(message, message.id))
         dest = folder / file_name
         status_msg = await message.reply_text("⬇️ جاري تحميل الفيديو...")
         task_id = f"{user_id}_rmthumb_{int(time.time())}"
@@ -3880,10 +3897,11 @@ async def receive_video_unified(client, message):
         dest.unlink(missing_ok=True)
 
         if not ok:
-            _why = LAST_FFMPEG_ERROR.splitlines()[-1][:160] if LAST_FFMPEG_ERROR else ""
+            _why = LAST_FFMPEG_ERROR.splitlines()[-1][:160] if LAST_FFMPEG_ERROR else "لا يوجد خطأ مسجل"
             await status_msg.edit_text(
-                "❌ فشل إزالة الغلاف. تأكد إن الملف فيديو صحيح."
-                + (f"\n\nالسبب من ffmpeg:\n`{_why}`" if _why else "")
+                "❌ فشل إزالة الغلاف. تأكد إن الملف فيديو صحيح.\n\n"
+                f"🔧 ffmpeg: `{FFMPEG_BIN}`\n"
+                f"السبب: `{_why}`"
             )
             return
 
