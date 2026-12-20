@@ -195,7 +195,7 @@ bot = Client(
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     workers=8,
-    max_concurrent_transmissions=2,
+    max_concurrent_transmissions=4,
     sleep_threshold=30
 )
 
@@ -896,7 +896,7 @@ async def get_user_client(user_id):
         api_id=int(API_ID),
         api_hash=API_HASH,
         workers=2,
-        max_concurrent_transmissions=1,
+        max_concurrent_transmissions=4,
         sleep_threshold=30
     )
     try:
@@ -1489,7 +1489,7 @@ async def handle_text(client, message):
             api_id=int(API_ID),
             api_hash=API_HASH,
             workers=2,
-            max_concurrent_transmissions=1,
+            max_concurrent_transmissions=4,
             sleep_threshold=30,
             lang_code="ar",
         )
@@ -1974,79 +1974,65 @@ async def run_single_download(client, message, channel_c, channel_username, mess
     except Exception as error:
         await status_msg.edit_text(f"❌ خطأ: `{error}`")
 
-PARALLEL_PARTS = 1                      # معطّل — الـ parallel يسبب FloodWait
-PARALLEL_MIN_SIZE = 999 * 1024 * 1024  # لن يُفعَّل عملياً
-CHUNK_SIZE = 512 * 1024                # غير مستخدم
-WRITE_BUFFER_BYTES = 64 * 1024 * 1024  # غير مستخدم
-WORKER_START_DELAY = 0.3               # غير مستخدم
+# تحميل متوازي للملفات الكبيرة: عدة طلبات في نفس الوقت لنفس الملف (أسرع بكثير من التحميل المتسلسل).
+# للتعطيل ضع PARALLEL_DL_PARTS=1 في متغيرات Railway، ولتخفيف الضغط قلّله إلى 2.
+PARALLEL_PARTS = max(1, int(os.getenv("PARALLEL_DL_PARTS", "3")))
+PARALLEL_MIN_SIZE = int(os.getenv("PARALLEL_DL_MIN_MB", "40")) * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024               # حجم القطعة في Pyrogram stream_media (ثابت 1 MiB)
+WRITE_BUFFER_BYTES = 8 * 1024 * 1024   # حجم المخزن المؤقت قبل الكتابة على الديسك لكل جزء
+WORKER_START_DELAY = 0.3               # تأخير بسيط بين بدء الأجزاء لتفادي FloodWait
 
 async def _parallel_download(fetch_client, msg, dest, size, progress=None):
+    """تحميل ملف واحد على عدة أجزاء متوازية بـ stream_media (قطع 1 MiB، offset بالقطع)."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     total_chunks = (size + CHUNK_SIZE - 1) // CHUNK_SIZE
-    parts = min(PARALLEL_PARTS, total_chunks)
+    parts = max(1, min(PARALLEL_PARTS, total_chunks))
     per = (total_chunks + parts - 1) // parts
 
-    # تخصيص الملف مسبقاً لتفادي fragmentation
     await asyncio.to_thread(_preallocate, dest, size)
-
     got = [0]
-
-    def _preallocate_sync(path, sz):
-        with open(path, "wb") as f:
-            f.truncate(sz)
-
-    async def worker(start_chunk, count, retries=2):
-        base_pos = start_chunk * CHUNK_SIZE
-        buf = bytearray()
-        flush_pos = base_pos
-
-        async def flush_buf_async():
-            nonlocal flush_pos
-            if buf:
-                data = bytes(buf)
-                pos = flush_pos
-                await asyncio.to_thread(_write_at, dest, pos, data)
-                flush_pos += len(data)
-                buf.clear()
-
-        for attempt in range(retries):
-            try:
-                buf.clear()
-                flush_pos = base_pos
-                async for chunk in fetch_client.stream_media(msg, limit=count, offset=start_chunk):
-                    buf.extend(chunk)
-                    got[0] += len(chunk)
-                    if len(buf) >= WRITE_BUFFER_BYTES:
-                        await flush_buf_async()
-                    if progress:
-                        progress(min(got[0], size), size)
-                await flush_buf_async()
-                return  # نجح
-            except FloodWait as e:
-                wait = max(1, int(getattr(e, "value", 10))) + 1
-                print(f"⏳ FloodWait {wait}s — احترام مدة الانتظار ثم محاولة أخيرة فقط.")
-                await asyncio.sleep(wait)
-                got[0] = max(0, got[0] - (flush_pos - base_pos))
-                if attempt == retries - 1:
-                    raise RuntimeError("تكرر FloodWait أثناء التنزيل؛ أوقفت العملية لحماية الحساب.") from e
-            except OSError as e:
-                # Broken pipe — أعد المحاولة بعد انتظار
-                if attempt == retries - 1:
-                    raise
-                print(f"⚠️ Broken pipe (محاولة {attempt+1}/{retries}) — إعادة...")
-                await asyncio.sleep(2 * (attempt + 1))
-                got[0] = max(0, got[0] - (flush_pos - base_pos))
-            except Exception:
-                if attempt == retries - 1:
-                    raise
-                await asyncio.sleep(1.5 * (attempt + 1))
-                got[0] = max(0, got[0] - (flush_pos - base_pos))
 
     def _write_at(path, pos, data):
         with open(path, "r+b") as f:
             f.seek(pos)
             f.write(data)
+
+    async def worker(start_chunk, count, retries=3):
+        base_pos = start_chunk * CHUNK_SIZE
+        for attempt in range(retries):
+            buf = bytearray()
+            buf_pos = base_pos
+            local = 0
+            try:
+                async for chunk in fetch_client.stream_media(msg, limit=count, offset=start_chunk):
+                    buf.extend(chunk)
+                    local += len(chunk)
+                    got[0] += len(chunk)
+                    if len(buf) >= WRITE_BUFFER_BYTES:
+                        data = bytes(buf)
+                        buf.clear()
+                        await asyncio.to_thread(_write_at, dest, buf_pos, data)
+                        buf_pos += len(data)
+                    if progress:
+                        await progress(min(got[0], size), size)
+                if buf:
+                    await asyncio.to_thread(_write_at, dest, buf_pos, bytes(buf))
+                return
+            except asyncio.CancelledError:
+                raise
+            except FloodWait as e:
+                got[0] = max(0, got[0] - local)
+                wait = max(1, int(getattr(e, "value", 10))) + 1
+                print(f"⏳ FloodWait {wait}s أثناء التحميل المتوازي")
+                if attempt == retries - 1:
+                    raise RuntimeError("تكرر FloodWait أثناء التنزيل؛ أوقفت العملية لحماية الحساب.") from e
+                await asyncio.sleep(wait)
+            except Exception:
+                got[0] = max(0, got[0] - local)
+                if attempt == retries - 1:
+                    raise
+                await asyncio.sleep(1.5 * (attempt + 1))
 
     tasks = []
     try:
@@ -2056,7 +2042,6 @@ async def _parallel_download(fetch_client, msg, dest, size, progress=None):
             if count <= 0:
                 break
             tasks.append(asyncio.create_task(worker(start, count)))
-            # تأخير تدريجي بين كل worker لتفادي FloodWait
             if i < parts - 1:
                 await asyncio.sleep(WORKER_START_DELAY)
         await asyncio.gather(*tasks)
@@ -2065,6 +2050,8 @@ async def _parallel_download(fetch_client, msg, dest, size, progress=None):
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+    if got[0] != size:
+        raise RuntimeError(f"حجم التحميل غير مكتمل ({got[0]} من {size}).")
     return str(dest)
 
 def _preallocate(path, size):
@@ -2093,6 +2080,22 @@ async def fast_download(fetch_client, msg, dest, progress=None):
                 pass
 
     kw = {"progress": _progress_wrapper} if progress else {}
+
+    # الملفات الكبيرة: تحميل متوازي، ولو فشل نرجع للتحميل المتسلسل الآمن.
+    _size = get_media_size(msg) or 0
+    if PARALLEL_PARTS > 1 and _size >= PARALLEL_MIN_SIZE:
+        try:
+            await _parallel_download(
+                fetch_client, msg, dest, _size,
+                progress=_progress_wrapper if progress else None
+            )
+            return str(dest)
+        except asyncio.CancelledError:
+            Path(dest).unlink(missing_ok=True)
+            raise
+        except Exception as _par_err:
+            print(f"⚠️ فشل التحميل المتوازي ({type(_par_err).__name__}: {_par_err}) — رجوع للتحميل العادي.")
+            Path(dest).unlink(missing_ok=True)
 
     # نمرر المجلد الأب فقط — Pyrogram سيحفظه بالاسم اللي يختاره
     try:
