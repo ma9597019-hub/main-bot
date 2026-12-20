@@ -3213,7 +3213,22 @@ async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, pa
         )
     except Exception as error:
         err_str = str(error)
-        if any(x in err_str.lower() for x in ("password", "bad password", "crc-32", "encrypted")):
+        _low = err_str.lower()
+        print(f"⚠️ extract error: {err_str[-400:]}")
+        _tool_markers = ("unsupported method", "cannot find working tool", "cannot open the file as",
+                         "not installed", "غير مثبت", "unsupported archive", "is not supported archive")
+        _pwd_markers = ("wrong password", "bad password", "incorrect password", "password is incorrect")
+        if any(m in _low for m in _tool_markers) and not any(m in _low for m in _pwd_markers):
+            # السيرفر نفسه لا يدعم الصيغة؛ ليس خطأ كلمة مرور.
+            await status_msg.edit_text(
+                "❌ السيرفر مش قادر يفك الأرشيف ده (غالباً RAR5 أو طريقة ضغط غير مدعومة)، "
+                "ومش بسبب كلمة المرور.\n"
+                "المطلوب: تثبيت 7-Zip الرسمي (7zz) في الـ Dockerfile.\n\n"
+                f"`{err_str[-250:]}`"
+            )
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            return
+        if any(x in _low for x in ("password", "bad password", "crc-32", "encrypted")):
             await status_msg.edit_text("❌ كلمة المرور غير صحيحة أو الأرشيف مشفر. أرسل كلمة المرور الصحيحة:")
             users[user_id]["state"] = "waiting_archive_password"
             users[user_id]["pending_archive"] = {"path": str(archive_path), "ext": ext, "name": archive_path.name, "auto": auto_finish}
@@ -3690,35 +3705,47 @@ async def embed_thumbnail(video_path: Path, thumb_path: Path, out_path: Path) ->
     except Exception:
         return False
 
+LAST_FFMPEG_ERROR = ""
+
+async def _run_ffmpeg(*args) -> bool:
+    """يشغّل ffmpeg ويحفظ آخر سطور الخطأ للتشخيص بدل إخفائها."""
+    global LAST_FFMPEG_ERROR
+    proc = await asyncio.create_subprocess_exec(
+        FFMPEG_BIN, *args,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE
+    )
+    _, err = await proc.communicate()
+    LAST_FFMPEG_ERROR = (err or b"").decode("utf-8", "ignore").strip()[-300:]
+    if proc.returncode != 0:
+        print(f"⚠️ ffmpeg rc={proc.returncode}: {LAST_FFMPEG_ERROR[-200:]}")
+    return proc.returncode == 0
+
 async def remove_thumbnail(video_path: Path, out_path: Path) -> bool:
-    """إزالة صورة الغلاف من الفيديو بـ ffmpeg"""
+    """إزالة صورة الغلاف (attached_pic) من الفيديو بدون إعادة ترميز."""
+    global LAST_FFMPEG_ERROR
     try:
-        proc = await asyncio.create_subprocess_exec(
-            FFMPEG_BIN, "-y",
-            "-i", str(video_path),
-            "-map", "0", "-map", "-0:v:1",
-            "-c", "copy",
-            str(out_path),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL
+        # 0:V = مسارات الفيديو الحقيقية فقط (يستثني صور الغلاف)، وباقي المسارات تُنسخ كما هي.
+        ok = await _run_ffmpeg(
+            "-y", "-i", str(video_path),
+            "-map", "0:V", "-map", "0:a?", "-map", "0:s?",
+            "-c", "copy", str(out_path)
         )
-        await proc.wait()
-        # لو ffmpeg رفض (مفيش thumbnail أصلاً) — اكتفي بنسخة الأصلي
-        if not out_path.exists() or out_path.stat().st_size == 0:
-            # جرب طريقة ثانية: strip all attached pictures
-            proc2 = await asyncio.create_subprocess_exec(
-                FFMPEG_BIN, "-y",
-                "-i", str(video_path),
-                "-vf", "setpts=PTS",
-                "-c:v", "copy", "-c:a", "copy",
-                "-map_metadata", "-1",
-                str(out_path),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL
+        if not ok:
+            # محاولة ثانية بدون الترجمات (بعض الحاويات لا تقبل نسخ مسارات الترجمة)
+            Path(out_path).unlink(missing_ok=True)
+            ok = await _run_ffmpeg(
+                "-y", "-i", str(video_path),
+                "-map", "0:V", "-map", "0:a?",
+                "-c", "copy", str(out_path)
             )
-            await proc2.wait()
-        return out_path.exists() and out_path.stat().st_size > 0
-    except Exception:
+        return ok and out_path.exists() and out_path.stat().st_size > 0
+    except FileNotFoundError:
+        LAST_FFMPEG_ERROR = "ffmpeg غير مثبت على السيرفر"
+        print("❌ ffmpeg غير موجود:", FFMPEG_BIN)
+        return False
+    except Exception as e:
+        LAST_FFMPEG_ERROR = f"{type(e).__name__}: {e}"[:300]
         return False
 
 # ── /addthumb ──────────────────────────────────
@@ -3853,7 +3880,11 @@ async def receive_video_unified(client, message):
         dest.unlink(missing_ok=True)
 
         if not ok:
-            await status_msg.edit_text("❌ فشل إزالة الغلاف. تأكد إن الملف فيديو صحيح.")
+            _why = LAST_FFMPEG_ERROR.splitlines()[-1][:160] if LAST_FFMPEG_ERROR else ""
+            await status_msg.edit_text(
+                "❌ فشل إزالة الغلاف. تأكد إن الملف فيديو صحيح."
+                + (f"\n\nالسبب من ffmpeg:\n`{_why}`" if _why else "")
+            )
             return
 
         await status_msg.edit_text("⬆️ جاري رفع الفيديو بدون غلاف...")
