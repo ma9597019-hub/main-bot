@@ -34,6 +34,8 @@ except RuntimeError:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
+import enum
+import re
 from dotenv import load_dotenv
 
 # تشخيص آمن لطرق إرسال رموز Telegram؛ لا نسجل رقم الهاتف أو الكود أو phone_code_hash.
@@ -45,61 +47,112 @@ login_logger = logging.getLogger("telegram_login")
 
 
 def _sent_code_type_name(value):
-    """استخرج اسم نوع الإرسال من كائن Pyrogram حتى لو ظهر اسمه العام SentCodeType."""
+    """
+    يرجّع اسم نوع الإرسال بصيغة موحّدة (APP / SMS / CALL / FLASH_CALL ...).
+
+    السبب الجذري للمشكلة: في Pyrogram 2.x الحقلين `SentCode.type` و`SentCode.next_type`
+    هما enum (pyrogram.enums.SentCodeType / NextCodeType) وليسا كائنات TL خام،
+    فالكود القديم كان يقرأ اسم الكلاس ("SentCodeType") ويبحث عن `.ID` غير الموجود في الـ enum،
+    فيفشل التعرف دائماً حتى لو كان Telegram أبلغ بوضوح أنه أرسل الكود داخل التطبيق.
+    """
     if value is None:
         return None
 
-    # بعض الإصدارات تعيد كائنات TL بأسماء subclasses مباشرة.
-    cls_name = type(value).__name__
-    if cls_name != "SentCodeType":
-        return cls_name
+    # الحالة الأساسية (Pyrogram 2.x / Kurigram): enum له .name
+    if isinstance(value, enum.Enum):
+        return str(value.name).upper()
 
-    # في حال كان الاسم عاماً، طابق constructor ID مع أنواع Pyrogram المعروفة.
+    cls_name = type(value).__name__
+
+    # كائنات TL الخام: SentCodeTypeApp / SentCodeTypeSms ... -> APP / SMS ...
+    if cls_name.startswith("SentCodeType") and cls_name != "SentCodeType":
+        tail = cls_name[len("SentCodeType"):]
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", tail).upper()
+
+    # طابق constructor ID مع أنواع raw المعروفة إن كان الاسم عاماً.
     type_id = getattr(value, "ID", None)
     auth_types = getattr(raw.types, "auth", None)
     if auth_types is not None and type_id is not None:
         for candidate_name in dir(auth_types):
-            if not candidate_name.startswith("SentCodeType"):
+            if not candidate_name.startswith("SentCodeType") or candidate_name == "SentCodeType":
                 continue
             candidate = getattr(auth_types, candidate_name, None)
             if getattr(candidate, "ID", object()) == type_id:
-                return candidate_name
+                tail = candidate_name[len("SentCodeType"):]
+                return re.sub(r"(?<!^)(?=[A-Z])", "_", tail).upper()
 
-    # لا نخمن نوع الإرسال من خصائص غير موثقة؛ نتركه عامًا إذا تعذر تحديده.
-    return cls_name
+    # لا نخمّن النوع؛ نعيد None ليظهر للمستخدم أنه غير معروف.
+    return None
+
+
+_SENT_CODE_LABELS = {
+    "APP": "📱 داخل تطبيق Telegram (محادثة Telegram الرسمية على جهاز مسجّل) — وليس SMS",
+    "SMS": "💬 رسالة SMS",
+    "CALL": "📞 مكالمة صوتية",
+    "FLASH_CALL": "📞 مكالمة فائتة للتحقق",
+    "MISSED_CALL": "📞 مكالمة فائتة للتحقق",
+    "FRAGMENT_SMS": "💬 رسالة تحقق عبر Fragment",
+    "FIREBASE_SMS": "💬 رسالة SMS عبر Firebase",
+    "SMS_WORD": "💬 رسالة SMS تحتوي كلمة تحقق",
+    "SMS_PHRASE": "💬 رسالة SMS تحتوي عبارة تحقق",
+    "EMAIL_CODE": "✉️ رسالة على البريد الإلكتروني المرتبط بالحساب",
+    "SETUP_EMAIL_REQUIRED": "✉️ Telegram يطلب ربط بريد إلكتروني أولاً",
+}
+
+_UNKNOWN_DELIVERY_LABEL = "لم يحدد Telegram طريقة الإرسال بشكل يمكن التعرف عليه"
 
 
 def _sent_code_type_label(value):
     name = _sent_code_type_name(value)
-    labels = {
-        "SentCodeTypeApp": "📱 تيليجرام يوجّه الكود إلى تطبيق Telegram على جهاز مسجّل",
-        "SentCodeTypeSms": "💬 رسالة SMS",
-        "SentCodeTypeCall": "📞 مكالمة صوتية",
-        "SentCodeTypeFlashCall": "📞 مكالمة فائتة للتحقق",
-        "SentCodeTypeMissedCall": "📞 مكالمة فائتة للتحقق",
-        "SentCodeTypeFragmentSms": "💬 رسالة تحقق عبر Fragment",
-        "SentCodeTypeFirebaseSms": "💬 رسالة SMS عبر Firebase",
-        "SentCodeTypeSmsWord": "💬 رسالة SMS تحتوي كلمة تحقق",
-        "SentCodeTypeSmsPhrase": "💬 رسالة SMS تحتوي عبارة تحقق",
-    }
-    return name, labels.get(name, "لم يحدد Telegram طريقة الإرسال بشكل يمكن التعرف عليه")
+    return name, _SENT_CODE_LABELS.get(name, _UNKNOWN_DELIVERY_LABEL)
 
 
 def _log_sent_code_result(stage, sent_code):
     code_type = getattr(sent_code, "type", None)
     next_type = getattr(sent_code, "next_type", None)
     name, _ = _sent_code_type_label(code_type)
-    next_name, _ = _sent_code_type_label(next_type) if next_type is not None else (None, None)
-    # repr محدود لكائن النوع فقط، وليس لكائن SentCode الكامل الذي يحتوي phone_code_hash.
+    next_name = _sent_code_type_name(next_type)
+    # نسجل نوع الإرسال فقط؛ لا نسجل SentCode كاملاً لأنه يحتوي phone_code_hash.
     try:
-        type_details = repr(code_type)[:500]
+        type_details = repr(code_type)[:200]
     except Exception:
         type_details = "<unavailable>"
     login_logger.info(
-        "%s accepted by Telegram; delivery_type=%s; next_type=%s; type_details=%s",
-        stage, name, next_name or "none", type_details
+        "%s accepted by Telegram; delivery_type=%s; next_type=%s; timeout=%s; type_repr=%s; type_class=%s",
+        stage, name or "unknown", next_name or "none",
+        getattr(sent_code, "timeout", None), type_details, type(code_type).__name__
     )
     return name, next_name
+
+
+def _next_type_label(next_name):
+    """نص عرض للطريقة التالية؛ بدون اختراع خيار غير موجود."""
+    if not next_name:
+        return "لا توجد طريقة إرسال أخرى متاحة الآن"
+    return _SENT_CODE_LABELS.get(next_name, next_name)
+
+
+def _login_error_text(e):
+    """رسالة عربية واضحة لأخطاء تسجيل الدخول، بالاعتماد على رمز RPC بدل نص الاستثناء."""
+    rpc = str(getattr(e, "ID", "") or type(e).__name__)
+    if isinstance(e, FloodWait) or rpc.startswith("FLOOD_WAIT"):
+        secs = max(1, int(getattr(e, "value", 0) or 1))
+        return f"⏳ Telegram طلب الانتظار {secs} ثانية قبل أي محاولة جديدة. لا تكرر الطلب."
+    table = {
+        "PHONE_NUMBER_INVALID": "❌ رقم الهاتف غير صحيح. اكتبه بالصيغة الدولية مثل `+201234567890`.",
+        "PHONE_NUMBER_BANNED": "🚫 Telegram يقول إن هذا الرقم محظور.",
+        "PHONE_NUMBER_FLOOD": "⏳ تم طلب أكواد كثيرة لهذا الرقم. انتظر عدة ساعات قبل المحاولة.",
+        "PHONE_PASSWORD_FLOOD": "⏳ محاولات كثيرة لهذا الرقم. انتظر قبل المحاولة.",
+        "PHONE_NUMBER_UNOCCUPIED": "❌ الرقم غير مسجّل في Telegram.",
+        "API_ID_INVALID": "❌ API_ID أو API_HASH غير صحيح في إعدادات Railway.",
+        "API_ID_PUBLISHED_FLOOD": "❌ هذا الـ API_ID محظور مؤقتاً. استخدم API_ID/API_HASH خاصين بك من my.telegram.org.",
+        "AUTH_RESTART": "🔁 Telegram طلب إعادة العملية من البداية. اضغط تسجيل الدخول وحاول مرة واحدة.",
+        "PHONE_CODE_EXPIRED": "⌛ الكود انتهت صلاحيته. اضغط تسجيل الدخول واطلب كوداً جديداً.",
+        "PHONE_CODE_EMPTY": "⚠️ الكود فاضي. أرسله بصيغة `1-2-3-4-5`.",
+        "PHONE_CODE_INVALID": "❌ الكود غير صحيح. أرسله مرة أخرى بصيغة `1-2-3-4-5`.",
+    }
+    return table.get(rpc)
+
 
 from pyrogram import Client, filters, idle, raw
 from pyrogram.types import (
@@ -1059,6 +1112,13 @@ async def resend_sms_command(client, message):
         await message.reply_text(f"⏳ انتظر {int(remaining) + 1} ثانية قبل طلب محاولة إرسال أخرى.")
         return
 
+    if getattr(sent_code_obj, "next_type", None) is None:
+        await message.reply_text(
+            "ℹ️ Telegram لم يعرض طريقة إرسال أخرى لهذا الطلب، فلا يمكن إعادة الإرسال.\n"
+            "تحقق من تطبيق Telegram على أجهزتك، أو ابدأ تسجيل الدخول من جديد بعد انتهاء مدة الانتظار."
+        )
+        return
+
     _resend_last_attempt[user_id] = now
     status_msg = await message.reply_text("⏳ جاري طلب طريقة إرسال أخرى من Telegram...")
 
@@ -1080,9 +1140,8 @@ async def resend_sms_command(client, message):
         await status_msg.edit_text(
             "✅ Telegram قبل طلب إعادة إرسال الرمز.\n\n"
             f"▪️ **الطريقة الحالية:** {type_label}\n"
-            f"▪️ **الطريقة التالية المتاحة:** `{next_type or 'غير محددة'}`\n\n"
-            "ملحوظة: قبول الطلب لا يضمن وصول SMS؛ قد يوجّه Telegram الرمز إلى تطبيق مفتوح على جهاز آخر. "
-            "تحقق من أجهزة Telegram المسجّل عليها الحساب."
+            f"▪️ **الطريقة التالية المتاحة:** {_next_type_label(next_type)}\n\n"
+            "ملحوظة: قبول الطلب لا يضمن وصول الرمز؛ تحقق من الوسيلة المذكورة أعلاه."
         )
     except asyncio.TimeoutError:
         login_logger.warning("resend_code timed out for user_id=%s", user_id)
@@ -1094,8 +1153,9 @@ async def resend_sms_command(client, message):
     except Exception as e:
         login_logger.error("resend_code failed for user_id=%s; error_type=%s; rpc_id=%s", user_id, type(e).__name__, getattr(e, "ID", None))
         await status_msg.edit_text(
-            f"❌ Telegram رفض إعادة الإرسال أو حدث خطأ: `{type(e).__name__}`.\n"
-            "راجع سجل Railway لمعرفة تفاصيل الخطأ."
+            _login_error_text(e)
+            or f"❌ Telegram رفض إعادة الإرسال أو حدث خطأ: `{type(e).__name__}`.\n"
+               "راجع سجل Railway لمعرفة تفاصيل الخطأ."
         )
 
 @bot.on_message(filters.command("logout") & filters.private)
@@ -1381,6 +1441,9 @@ async def handle_text(client, message):
 
     if state == "waiting_phone":
         phone = text.replace(" ", "")
+        if not re.fullmatch(r"\+?[0-9\-()]{7,20}", phone):
+            await message.reply_text("⚠️ اكتب رقم الهاتف بالصيغة الدولية، مثال: `+201234567890`")
+            return
         login_logger.info("phone number received; user_id=%s; starting Telegram auth request",
                           user_id)
         now = time.time()
@@ -1428,14 +1491,31 @@ async def handle_text(client, message):
             }
             users[user_id]["state"] = "waiting_code"
 
-            # لا ندّعي وصول الرمز فعليًا؛ Telegram يحدد قناة الإرسال وقد تكون داخل التطبيق.
+            # لا ندّعي وصول الرمز فعليًا؛ نعرض ما أبلغ به Telegram فقط.
+            if code_type == "APP":
+                where_txt = (
+                    "افتح تطبيق Telegram على أي جهاز مسجّل عليه الحساب، وابحث عن محادثة **Telegram** الرسمية "
+                    "(الإشعار قد يصل داخل التطبيق فقط). **لن يصلك SMS** بهذه الطريقة."
+                )
+            elif code_type in ("SMS", "FRAGMENT_SMS", "FIREBASE_SMS", "SMS_WORD", "SMS_PHRASE"):
+                where_txt = "تحقق من رسائل SMS على الرقم الذي أدخلته (قد يتأخر دقائق)."
+            elif code_type in ("CALL", "FLASH_CALL", "MISSED_CALL"):
+                where_txt = "Telegram سيتصل بالرقم؛ انتبه للمكالمة."
+            elif code_type == "EMAIL_CODE":
+                where_txt = "تحقق من بريدك الإلكتروني المرتبط بالحساب."
+            else:
+                where_txt = "تحقق من تطبيق Telegram على أجهزتك ثم من SMS. لم يحدد Telegram الوسيلة بوضوح."
+            resend_hint = (
+                "\nلو لم يصل: /resend_sms لطلب الطريقة التالية (مرة واحدة فقط وبعد الانتظار)."
+                if next_type else ""
+            )
             await status_msg.edit_text(
                 "📨 Telegram قبل طلب إرسال رمز تسجيل الدخول.\n\n"
                 f"▪️ **طريقة الإرسال التي أبلغ بها Telegram:** {type_msg}\n"
-                f"▪️ **الطريقة التالية المتاحة:** `{next_type or 'غير محددة'}`\n\n"
-                "افتح Telegram على أي جهاز مسجّل عليه الحساب وتحقق من المحادثة الرسمية، "
-                "ثم تحقق من SMS إذا كانت طريقة الإرسال المعروضة رسالة نصية.\n\n"
-                "أرسل الرمز بصيغة: `1-2-3-4-5`."
+                f"▪️ **الطريقة التالية المتاحة:** {_next_type_label(next_type)}\n\n"
+                f"{where_txt}\n\n"
+                "أرسل الرمز بصيغة: `1-2-3-4-5` (بشرطات، حتى لا يلغيه Telegram عند مشاركته)."
+                f"{resend_hint}"
             )
         except asyncio.TimeoutError:
             login_logger.warning("send_code timed out for user_id=%s", user_id)
@@ -1453,8 +1533,9 @@ async def handle_text(client, message):
             users[user_id]["state"] = None
             users[user_id]["auth"] = {}
             await status_msg.edit_text(
-                f"❌ Telegram لم يقبل طلب إرسال الرمز: `{type(e).__name__}`.\n"
-                "راجع سجل Railway لمعرفة تفاصيل الخطأ، ولا تكرر الطلب بسرعة."
+                _login_error_text(e)
+                or f"❌ Telegram لم يقبل طلب إرسال الرمز: `{type(e).__name__}`.\n"
+                   "راجع سجل Railway لمعرفة تفاصيل الخطأ، ولا تكرر الطلب بسرعة."
             )
         return
 
@@ -1486,6 +1567,10 @@ async def handle_text(client, message):
         except SessionPasswordNeeded:
             users[user_id]["state"] = "waiting_password"
             await status_msg.edit_text("🔐 أرسل كلمة مرور التحقق بخطوتين:")
+        except PhoneCodeInvalid:
+            # كود خاطئ: نبقي الجلسة وphone_code_hash كما هما ونسمح بمحاولة أخرى.
+            login_logger.warning("invalid login code; user_id=%s", user_id)
+            await status_msg.edit_text(_login_error_text(PhoneCodeInvalid()) )
         except asyncio.TimeoutError:
             try: await user_cli.disconnect()
             except Exception: pass
@@ -1493,12 +1578,15 @@ async def handle_text(client, message):
             users[user_id]["auth"] = {}
             await status_msg.edit_text("⏱️ انتهت المهلة، حاول مجدداً.")
         except Exception as e:
+            login_logger.error("sign_in failed for user_id=%s; error_type=%s; rpc_id=%s", user_id, type(e).__name__, getattr(e, "ID", None))
             try: await user_cli.disconnect()
             except Exception: pass
             delete_user_session(user_id)
             users[user_id]["state"] = None
             users[user_id]["auth"] = {}
-            await status_msg.edit_text(f"❌ خطأ: `{e}`\n\nاضغط تسجيل الدخول وحاول من جديد.")
+            await status_msg.edit_text(
+                (_login_error_text(e) or f"❌ خطأ: `{e}`") + "\n\nاضغط تسجيل الدخول وحاول من جديد."
+            )
         return
 
     if state == "waiting_password":
