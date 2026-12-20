@@ -189,13 +189,18 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
     print("❌ خطأ: يرجى إدخال BOT_TOKEN و API_ID و API_HASH داخل ملف .env")
     raise SystemExit
 
+# عدد أجزاء التحميل المتوازي. يجب أن يكون حد النقل المتزامن في Pyrogram أكبر منه،
+# وإلا كل الأجزاء تقف في طابور سيمافور واحد وتبقى السرعة بطيئة.
+_DL_PARTS_ENV = max(1, int(os.getenv("PARALLEL_DL_PARTS", "6")))
+_MAX_TX = max(4, _DL_PARTS_ENV + 1)
+
 bot = Client(
     "file_zip_bot",
     api_id=int(API_ID),
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     workers=8,
-    max_concurrent_transmissions=4,
+    max_concurrent_transmissions=_MAX_TX,
     sleep_threshold=30
 )
 
@@ -923,7 +928,7 @@ async def get_user_client(user_id):
         api_id=int(API_ID),
         api_hash=API_HASH,
         workers=2,
-        max_concurrent_transmissions=4,
+        max_concurrent_transmissions=_MAX_TX,
         sleep_threshold=30
     )
     try:
@@ -1518,7 +1523,7 @@ async def handle_text(client, message):
             api_id=int(API_ID),
             api_hash=API_HASH,
             workers=2,
-            max_concurrent_transmissions=4,
+            max_concurrent_transmissions=_MAX_TX,
             sleep_threshold=30,
             lang_code="ar",
         )
@@ -1684,6 +1689,20 @@ async def handle_text(client, message):
             state = "waiting_multi_repack_password"
         elif _pa and Path(_pa.get("path", "")).is_file():
             state = "waiting_archive_password"
+        elif _pm or _pa:
+            # كان فيه أرشيف ينتظر الباسورد لكن ملفه اختفى (غالباً إعادة تشغيل/نشر جديد على Railway).
+            users[user_id].pop("pending_multi_repack", None)
+            users[user_id].pop("pending_archive", None)
+            await message.reply_text(
+                "⚠️ الأرشيف اللي كان ينتظر كلمة المرور لم يعد موجوداً على السيرفر "
+                "(غالباً البوت اتعمله إعادة تشغيل). ابدأ السحب من جديد.",
+                reply_markup=build_keyboard(user_id))
+            return
+        elif users[user_id].get("auto_repack_download"):
+            # التحميل لسه شغال: احتفظ بالباسورد واستخدمه أول ما يخلص بدل رفضه كأنه رابط غلط.
+            users[user_id]["early_password"] = text
+            await message.reply_text("🔐 استلمت كلمة المرور. هستخدمها تلقائياً أول ما التحميل يخلص.")
+            return
 
     if state == "waiting_multi_repack_password":
         pending = users[user_id].get("pending_multi_repack")
@@ -2015,11 +2034,11 @@ async def run_single_download(client, message, channel_c, channel_username, mess
 
 # تحميل متوازي للملفات الكبيرة: عدة طلبات في نفس الوقت لنفس الملف (أسرع بكثير من التحميل المتسلسل).
 # للتعطيل ضع PARALLEL_DL_PARTS=1 في متغيرات Railway، ولتخفيف الضغط قلّله إلى 2.
-PARALLEL_PARTS = max(1, int(os.getenv("PARALLEL_DL_PARTS", "3")))
-PARALLEL_MIN_SIZE = int(os.getenv("PARALLEL_DL_MIN_MB", "40")) * 1024 * 1024
+PARALLEL_PARTS = _DL_PARTS_ENV
+PARALLEL_MIN_SIZE = int(os.getenv("PARALLEL_DL_MIN_MB", "8")) * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024               # حجم القطعة في Pyrogram stream_media (ثابت 1 MiB)
 WRITE_BUFFER_BYTES = 8 * 1024 * 1024   # حجم المخزن المؤقت قبل الكتابة على الديسك لكل جزء
-WORKER_START_DELAY = 0.3               # تأخير بسيط بين بدء الأجزاء لتفادي FloodWait
+WORKER_START_DELAY = 0.15              # تأخير بسيط بين بدء الأجزاء لتفادي FloodWait
 
 async def _parallel_download(fetch_client, msg, dest, size, progress=None):
     """تحميل ملف واحد على عدة أجزاء متوازية بـ stream_media (قطع 1 MiB، offset بالقطع)."""
@@ -2849,6 +2868,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 downloaded = [Path(x) for x in dict.fromkeys(stats.get("new_files", [])) if Path(x).is_file()]
                 archives = [x for x in downloaded if detect_archive_type_any(x)]
                 if len(archives) != 1:
+                    users.get(user_id, {}).pop("early_password", None)
                     names = "\n".join(f"• `{x.name}`" for x in downloaded[:8]) or "• (لا توجد ملفات)"
                     await safe_edit_text(status_msg,
                         "⚠️ اكتمل السحب، لكن يلزم وجود أرشيف واحد فقط داخل الرسائل. "
@@ -2863,7 +2883,10 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         needs_pwd = await asyncio.to_thread(archive_needs_password, archive, ext)
                     except Exception:
                         needs_pwd = False
-                    if needs_pwd:
+                    early_pwd = users.get(user_id, {}).pop("early_password", None)
+                    if early_pwd:  # حتى لو الكشف لم يتعرف على التشفير (مثل رؤوس RAR5 المشفرة)
+                        await finish_multi_repack(client, user_id, str(archive), ext, early_pwd, message)
+                    elif needs_pwd:
                         users[user_id]["pending_multi_repack"] = {"path": str(archive), "ext": ext}
                         users[user_id]["state"] = "waiting_multi_repack_password"
                         await safe_edit_text(status_msg,
@@ -2957,7 +2980,8 @@ def archive_needs_password(archive_path, ext):
 
 def find_7z_binary():
     """العثور على 7-Zip/7zz المثبت على السيرفر."""
-    return shutil.which("7z") or shutil.which("7zz") or shutil.which("7za")
+    # 7zz الرسمي يدعم RAR5؛ نفضّله على p7zip الذي لا يفك RAR في Debian.
+    return shutil.which("7zz") or shutil.which("7z") or shutil.which("7za")
 
 
 def extract_with_7z(archive_path, extract_dir, password=None):
