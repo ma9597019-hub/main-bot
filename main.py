@@ -256,6 +256,24 @@ def format_size(size):
         index += 1
     return f"{size:.2f} {units[index]}"
 
+def _progress_card(title, current, total, speed=0.0, eta=0.0, unit="bytes", extra=""):
+    """بطاقة تقدم بنفس شكل شريط الرفع: عنوان + شريط 20 خانة + نسبة + الحجم + السرعة والوقت المتبقي."""
+    pct = min(100.0, current * 100 / total) if total > 0 else 0.0
+    filled = int(pct / 5)
+    bar = "🟩" * filled + "⬜" * (20 - filled)
+    if unit == "bytes":
+        amount = f"{format_size(current)} / {format_size(total)}"
+        tail = f"🚀 `{format_size(speed)}/s` | ⏱ `{int(eta)}ث`"
+    else:
+        amount = f"{int(current)} / {int(total)} رسالة"
+        tail = ""
+    lines = [f"**{title}**", bar, f"`{pct:.0f}%`", f"`{amount}`"]
+    if tail:
+        lines.append(tail)
+    if extra:
+        lines.append(extra)
+    return "\n".join(lines)
+
 def get_media_size(msg):
     if not msg:
         return None
@@ -512,8 +530,8 @@ def split_file_inplace(file_path, part_size=MAX_UPLOAD_PART_BYTES):
     print(f"   🗑️ حُذف الملف الأصلي لتحرير المساحة")
     return parts
 
-def split_file(file_path, part_size=MAX_UPLOAD_PART_BYTES):
-    """تقسيم ملف كبير لأجزاء — بدون تحميل كل الجزء في الذاكرة."""
+def split_file(file_path, part_size=MAX_UPLOAD_PART_BYTES, progress=None):
+    """تقسيم ملف كبير لأجزاء — بدون تحميل كل الجزء في الذاكرة. progress(done, total) اختياري."""
     file_path = Path(file_path)
     total_size = file_path.stat().st_size
     if total_size <= part_size:
@@ -521,6 +539,7 @@ def split_file(file_path, part_size=MAX_UPLOAD_PART_BYTES):
 
     COPY_CHUNK = 32 * 1024 * 1024  # 32 MB في كل مرة قراءة
     parts = []
+    split_done = 0
     with open(file_path, "rb") as f:
         part_num = 1
         while True:
@@ -534,6 +553,9 @@ def split_file(file_path, part_size=MAX_UPLOAD_PART_BYTES):
                         break
                     pf.write(chunk)
                     written += len(chunk)
+                    split_done += len(chunk)
+                    if progress:
+                        progress(split_done, total_size)
             if written == 0:
                 part_path.unlink(missing_ok=True)
                 break
@@ -720,8 +742,8 @@ async def single_repack_start_callback(client, callback_query):
     users[user_id]["auto_repack_download"] = True
     await callback_query.answer()
     await callback_query.message.reply_text(
-        "🔓 **السحب المنفرد + فك حماية الأرشيف**\\n\\n"
-        "أرسل رابط رسالة واحدة تحتوي على ملف ZIP أو RAR أو 7z.\\n"
+        "🔓 **السحب المنفرد + فك حماية الأرشيف**\n\n"
+        "أرسل رابط رسالة واحدة تحتوي على ملف ZIP أو RAR أو 7z.\n"
         "سيتم تنزيل الأرشيف، وطلب كلمة المرور إذا كان محمياً، ثم فكّه وإعادة ضغط محتوياته في ZIP بدون كلمة مرور وإرساله لك.\\n\\n"
         "❌ للإلغاء: /cancel"
     )
@@ -2370,7 +2392,7 @@ def has_sendable_content(msg):
     # بعض الأنواع الخاصة لها media دون أن تكون ضمن أنواع الملفات القابلة للتنزيل.
     return getattr(msg, "media", None) is not None
 
-async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event):
+async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event, on_progress=None):
     result = []
     for i in range(0, len(ids), BATCH_SIZE):
         if cancel_event.is_set():
@@ -2396,6 +2418,11 @@ async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event):
             if has_sendable_content(m)
             and isinstance(getattr(m, "id", None), int) and m.id > 0
         )
+        if on_progress:
+            try:
+                await on_progress(min(i + BATCH_SIZE, len(ids)), len(ids))
+            except Exception:
+                pass
         # تأخير عشوائي بين كل batch لتجنب حظر الحساب
         if i + BATCH_SIZE < len(ids):
             await asyncio.sleep(random.uniform(0.5, 1.5))
@@ -2440,9 +2467,19 @@ async def run_message_range_download(client, message, first_link, last_link, for
             await status_msg.edit_text(error)
             return
 
-        await status_msg.edit_text("📡 جاري جلب الرسائل...", reply_markup=cancel_markup)
+        await safe_edit_text(status_msg, _progress_card("جاري جلب الرسائل 📡", 0, count, unit="count"), cancel_markup)
+        _fetch_last = [0.0]
+
+        async def _fetch_progress(done_n, total_n):
+            _now = time.time()
+            if done_n < total_n and _now - _fetch_last[0] < 2.5:
+                return
+            _fetch_last[0] = _now
+            await safe_edit_text(status_msg, _progress_card("جاري جلب الرسائل 📡", done_n, total_n, unit="count"), cancel_markup)
+
         messages = await fetch_messages_batched(
-            fetch_client, chat_target, list(range(start_id, end_id + 1)), cancel_event
+            fetch_client, chat_target, list(range(start_id, end_id + 1)), cancel_event,
+            on_progress=_fetch_progress
         )
         total = len(messages)
         if total == 0:
@@ -2464,19 +2501,25 @@ async def run_message_range_download(client, message, first_link, last_link, for
             if not force and now - last_edit[0] < 3:
                 return
             last_edit[0] = now
-            pct = stats["done"] * 100 / total
-            filled = int(pct // 10)
-            bar = "█" * filled + "▒" * (10 - filled)
-            text = (
-                f"📬 **جاري السحب المتعدد 🚀**\n\n[{bar}] `{pct:.0f}%`\n"
-                f"▪️ **الرسائل:** `{stats['done']} / {total}`"
-            )
-            if stats["current"]:
-                text += f"\n▪️ **الحالي:** `{stats['current']}`"
             if stats["dl_total"]:
                 got = stats["dl_done"] + sum(stats["inflight"].values())
-                el = max(time.time() - stats["t0"], 1)
-                text += f"\n⬇️ **التحميل:** `{format_size(got)} / {format_size(stats['dl_total'])}` ({format_size(got / el)}/s)"
+                samples = stats.setdefault("samples", [])
+                samples.append((now, got))
+                samples[:] = [x for x in samples if now - x[0] <= 15]
+                t0_s, c0_s = samples[0]
+                elapsed = max(now - (stats["t0"] or now), 1)
+                if now - t0_s >= 2 and got > c0_s:
+                    speed = (got - c0_s) / (now - t0_s)
+                else:
+                    speed = got / elapsed
+                eta = (stats["dl_total"] - got) / speed if speed > 0 else 0
+                extra = f"📬 الرسائل: `{stats['done']} / {total}`"
+                if stats["current"]:
+                    extra += f"\n▪️ الحالي: `{stats['current']}`"
+                text = _progress_card("جودة أصلية — بث مباشر ⚡", got, stats["dl_total"], speed, eta, "bytes", extra)
+            else:
+                extra = f"▪️ الحالي: `{stats['current']}`" if stats["current"] else ""
+                text = _progress_card("جاري السحب المتعدد 🚀", stats["done"], total, unit="count", extra=extra)
             await safe_edit_text(status_msg, text, cancel_markup)
 
         async def process_zip(msg):
@@ -2491,8 +2534,9 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         file_name = get_media_file_name(msg, mid)
                         dest_path = build_original_dest(folder, mid, file_name)
                         sz = get_media_size(msg) or 0
-                        stats["dl_total"] += sz
                         def _cb(cur, tot, _mid=mid):
+                            if cancel_event.is_set():
+                                raise asyncio.CancelledError("تم إلغاء العملية بواسطة المستخدم.")
                             stats["inflight"][_mid] = cur
                         await fast_download(fetch_client, msg, dest_path, progress=_cb)
                         stats["inflight"].pop(mid, None)
@@ -2509,6 +2553,11 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         await asyncio.to_thread(dest_path.write_text, text_content, "utf-8")
                         if user_id in users:
                             users[user_id]["files"].append(str(dest_path))
+            except asyncio.CancelledError:
+                if cancel_event.is_set():
+                    stats["inflight"].pop(mid, None)
+                    return
+                raise
             except Exception as e:
                 stats["failed"] += 1
                 stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
@@ -2609,7 +2658,20 @@ async def run_message_range_download(client, message, first_link, last_link, for
             ))
 
         if mode != "direct":
-            await asyncio.gather(*(process_zip(m) for m in messages))
+            # الحجم الكلي يُحسب مسبقاً حتى تكون النسبة صحيحة من أول لحظة.
+            stats["dl_total"] = sum((get_media_size(m) or 0) for m in messages if has_media(m))
+            stats["t0"] = time.time()
+
+            async def _zip_ticker():
+                while True:
+                    await asyncio.sleep(3)
+                    await report(force=True)
+
+            _zip_ticker_task = asyncio.create_task(_zip_ticker())
+            try:
+                await asyncio.gather(*(process_zip(m) for m in messages))
+            finally:
+                _zip_ticker_task.cancel()
         else:
             use_copy = False
             start_i = 0
@@ -3122,34 +3184,51 @@ async def repack_execute_callback(client, callback_query):
         final_size = out_path.stat().st_size
 
         if final_size <= REPACK_MAX_PART_BYTES:
-            await client.send_document(
-                user_id,
-                str(out_path),
-                file_name=out_path.name,
-                caption=f"✅ تم فك الضغط وإعادة الضغط بصيغة {fmt.upper()}\n📦 {out_path.name}\n📊 {format_size(final_size)}"
-            )
+            up_prog = Progress(status, f"{user_id}_repack_up_{int(time.time())}",
+                               title="جاري رفع الأرشيف 📤", file_name=out_path.name)
+            try:
+                await client.send_document(
+                    user_id,
+                    str(out_path),
+                    file_name=out_path.name,
+                    caption=f"✅ تم فك الضغط وإعادة الضغط بصيغة {fmt.upper()}\n📦 {out_path.name}\n📊 {format_size(final_size)}",
+                    progress=up_prog
+                )
+            finally:
+                up_prog.cleanup()
             part_count = 1
         else:
             await status.edit_text(
                 f"✂️ حجم الأرشيف النهائي {format_size(final_size)}، أكبر من 2 GB.\n"
                 "جاري تقسيمه إلى أجزاء لا يتجاوز كل جزء 2 GB..."
             )
-            parts = await asyncio.to_thread(split_file, out_path, REPACK_MAX_PART_BYTES)
+            split_prog = Progress(status, f"{user_id}_repack_split_{int(time.time())}",
+                                  title="جاري التقسيم ✂️", file_name=out_path.name)
+            try:
+                parts = await asyncio.to_thread(split_file, out_path, REPACK_MAX_PART_BYTES, split_prog.sync_call)
+            finally:
+                split_prog.cleanup()
             part_count = len(parts)
 
             for index, part_path in enumerate(parts, 1):
                 part_size = part_path.stat().st_size
-                await client.send_document(
-                    chat_id=user_id,
-                    document=str(part_path),
-                    file_name=part_path.name,
-                    caption=(
-                        f"📦 **{out_path.name}**\n"
-                        f"🧩 الجزء **{index}/{part_count}**\n"
-                        f"📊 الحجم: `{format_size(part_size)}`\n"
-                        "احتفظ بكل الأجزاء في نفس المجلد لإعادة تجميع الأرشيف."
+                up_prog = Progress(status, f"{user_id}_repack_part_{index}_{int(time.time())}",
+                                   title=f"جاري رفع الجزء {index}/{part_count} 📤", file_name=part_path.name)
+                try:
+                    await client.send_document(
+                        chat_id=user_id,
+                        document=str(part_path),
+                        file_name=part_path.name,
+                        caption=(
+                            f"📦 **{out_path.name}**\n"
+                            f"🧩 الجزء **{index}/{part_count}**\n"
+                            f"📊 الحجم: `{format_size(part_size)}`\n"
+                            "احتفظ بكل الأجزاء في نفس المجلد لإعادة تجميع الأرشيف."
+                        ),
+                        progress=up_prog
                     )
-                )
+                finally:
+                    up_prog.cleanup()
 
             # ضم الأجزاء بالترتيب يعيد الملف الأصلي حرفياً.
             ordered_names = [part.name for part in parts]
@@ -3179,6 +3258,8 @@ async def repack_execute_callback(client, callback_query):
             f"✅ تم إنشاء الأرشيف وإرساله بنجاح.\n📦 الصيغة: {fmt.upper()}\n🧩 عدد الملفات المرسلة: {part_count}",
             reply_markup=build_keyboard(user_id)
         )
+    except asyncio.CancelledError:
+        await safe_edit_text(status, "❌ تم إلغاء العملية. الملفات المؤقتة محفوظة، ويمكنك إعادة المحاولة.")
     except Exception as error:
         # عند فشل رفع أي جزء نحتفظ بالأرشيف والأجزاء والملفات المستخرجة لإعادة المحاولة.
         await status.edit_text(
