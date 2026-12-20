@@ -425,10 +425,37 @@ def get_user_folder(user_id):
 def get_user_total_size(files):
     return sum(Path(f).stat().st_size for f in files if Path(f).exists())
 
-def clean_user_folder(user_id):
+def _pending_keep_paths(user_id):
+    """مسارات أرشيفات معلّقة (تنتظر كلمة مرور/اختيار) يجب ألا تُمسح تلقائياً."""
+    u = users.get(user_id, {}) or {}
+    keep = []
+    for key in ("pending_multi_repack", "pending_archive"):
+        item = u.get(key)
+        if item and item.get("path"):
+            keep.append(Path(item["path"]).resolve())
+    pr = u.get("pending_repack")
+    if pr:
+        for k in ("dir", "source"):
+            if pr.get(k):
+                keep.append(Path(pr[k]).resolve())
+    return keep
+
+def clean_user_folder(user_id, keep_pending=True):
     folder = TEMP_DIR / str(user_id)
-    if folder.exists():
+    if not folder.exists():
+        return
+    keep = _pending_keep_paths(user_id) if keep_pending else []
+    if not keep:
         shutil.rmtree(folder)
+        return
+    for child in folder.iterdir():
+        c = child.resolve()
+        if any(k == c or c in k.parents for k in keep):
+            continue  # يحتوي أرشيفاً معلّقاً بانتظار كلمة المرور
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
 
 TEXT_EXTS = {".txt", ".json", ".csv", ".html", ".xml", ".md", ".log", ".py"}
 
@@ -978,8 +1005,10 @@ async def mode_command(client, message):
 @bot.on_message(filters.command("clear") & filters.private)
 async def clear_command(client, message):
     user_id = message.from_user.id
-    clean_user_folder(user_id)
+    clean_user_folder(user_id, keep_pending=False)
     ensure_user(user_id)
+    for _k in ("pending_multi_repack", "pending_archive", "pending_repack"):
+        users[user_id].pop(_k, None)
     users[user_id]["files"] = []
     await message.reply_text("🗑️ تم مسح الملفات.")
 
@@ -1647,6 +1676,15 @@ async def handle_text(client, message):
             await status_msg.edit_text(f"❌ خطأ: `{e}`\n\nاضغط تسجيل الدخول وحاول من جديد.")
         return
 
+    # لو الحالة اتصفّرت (قائمة/إلغاء/إعادة تشغيل الواجهة) وفيه أرشيف ينتظر كلمة المرور، اعتبر النص كلمة المرور.
+    if state is None and text and not text.startswith("/") and "t.me/" not in text:
+        _pm = users[user_id].get("pending_multi_repack")
+        _pa = users[user_id].get("pending_archive")
+        if _pm and Path(_pm.get("path", "")).is_file():
+            state = "waiting_multi_repack_password"
+        elif _pa and Path(_pa.get("path", "")).is_file():
+            state = "waiting_archive_password"
+
     if state == "waiting_multi_repack_password":
         pending = users[user_id].get("pending_multi_repack")
         if not pending or not Path(pending.get("path", "")).is_file():
@@ -1674,7 +1712,8 @@ async def handle_text(client, message):
         users[user_id]["state"] = None
         users[user_id].pop("pending_archive", None)
         status_msg = await message.reply_text("🔐 جاري فك الضغط بكلمة المرور...")
-        await do_extract_and_send(client, user_id, archive_path, arch_info["ext"], status_msg, password=password)
+        await do_extract_and_send(client, user_id, archive_path, arch_info["ext"], status_msg,
+                                  password=password, auto_finish=bool(arch_info.get("auto")))
         return
 
     if state == "waiting_for_name":
@@ -3104,9 +3143,9 @@ async def finish_multi_repack(client, user_id, archive_path, ext, password, repl
     archive_path = Path(archive_path)
     status = await reply_to.reply_text("⏳ جاري فك الأرشيف...")
     users[user_id].pop("pending_multi_repack", None)
-    await do_extract_and_send(client, user_id, archive_path, ext, status, password=password)
+    await do_extract_and_send(client, user_id, archive_path, ext, status, password=password, auto_finish=True)
 
-async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, password=None):
+async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, password=None, auto_finish=False):
     """يفك الأرشيف ثم يتيح إعادة ضغطه مع الاحتفاظ بالاسم الأصلي افتراضياً."""
     archive_path = Path(archive_path)
     extract_dir = archive_path.parent / f"repack_{user_id}"
@@ -3127,6 +3166,11 @@ async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, pa
             "source": str(archive_path),
         }
         users[user_id]["state"] = None
+        if auto_finish:
+            # فك الحماية: ZIP بنفس الاسم بدون كلمة مرور، بدون انتظار ضغطات إضافية.
+            await status_msg.edit_text(f"✅ تم فك الضغط ({len(extracted_files)} ملف). جاري إنشاء ZIP بدون كلمة مرور وإرساله...")
+            await execute_repack(client, user_id, status_msg)
+            return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("📦 ZIP", callback_data="repack_fmt_zip"),
              InlineKeyboardButton("🗜️ 7z", callback_data="repack_fmt_7z"),
@@ -3148,7 +3192,7 @@ async def do_extract_and_send(client, user_id, archive_path, ext, status_msg, pa
         if any(x in err_str.lower() for x in ("password", "bad password", "crc-32", "encrypted")):
             await status_msg.edit_text("❌ كلمة المرور غير صحيحة أو الأرشيف مشفر. أرسل كلمة المرور الصحيحة:")
             users[user_id]["state"] = "waiting_archive_password"
-            users[user_id]["pending_archive"] = {"path": str(archive_path), "ext": ext, "name": archive_path.name}
+            users[user_id]["pending_archive"] = {"path": str(archive_path), "ext": ext, "name": archive_path.name, "auto": auto_finish}
         else:
             await status_msg.edit_text(f"❌ خطأ فك الضغط:\n`{error}`", reply_markup=build_keyboard(user_id))
         shutil.rmtree(extract_dir, ignore_errors=True)
@@ -3194,15 +3238,21 @@ async def repack_execute_callback(client, callback_query):
     if not data:
         await callback_query.answer("لا توجد ملفات جاهزة.", show_alert=True); return
     await callback_query.answer()
+    await execute_repack(client, user_id, callback_query.message)
+
+async def execute_repack(client, user_id, reply_to):
+    data = users.get(user_id, {}).get("pending_repack")
+    if not data:
+        return
     fmt = data.get("fmt", "zip")
     name = data.get("name") or "archive"
     password = data.get("password")
     if fmt == "rar" and password:
-        await callback_query.message.reply_text("⚠️ كلمة المرور غير متاحة لإنشاء RAR هنا. اختر ZIP أو 7z أو أزل كلمة المرور.")
+        await reply_to.reply_text("⚠️ كلمة المرور غير متاحة لإنشاء RAR هنا. اختر ZIP أو 7z أو أزل كلمة المرور.")
         return
 
     out_path = Path(data["dir"]).parent / f"{name}.{fmt}"
-    status = await callback_query.message.reply_text("🗜️ جاري إنشاء الأرشيف الجديد...")
+    status = await reply_to.reply_text("🗜️ جاري إنشاء الأرشيف الجديد...")
     parts = []
     try:
         # هذا المسار مشترك بين السحب المنفرد والمتعدد + فك الحماية.
@@ -3551,8 +3601,11 @@ async def rename_callback(client, callback_query):
 @bot.on_callback_query(filters.regex("^clear$"))
 async def clear_callback(client, callback_query):
     user_id = callback_query.from_user.id
-    clean_user_folder(user_id)
-    if user_id in users: users[user_id]["files"] = []
+    clean_user_folder(user_id, keep_pending=False)
+    if user_id in users:
+        users[user_id]["files"] = []
+        for _k in ("pending_multi_repack", "pending_archive", "pending_repack"):
+            users[user_id].pop(_k, None)
     await callback_query.answer("🗑️ تم مسح الملفات.", show_alert=True)
 
 @bot.on_callback_query(filters.regex("^restart$"))
@@ -3567,6 +3620,10 @@ async def restart_callback(client, callback_query):
         "files": [], "zip_name": "files", "state": None, "auth": {},
         "mode": selected_mode, "compress_fmt": selected_fmt
     }
+    # لا نفقد أرشيفاً ينتظر كلمة المرور بسبب الضغط على تحديث/إلغاء.
+    for _k in ("pending_multi_repack", "pending_archive", "pending_repack"):
+        if previous.get(_k):
+            users[actual_user_id][_k] = previous[_k]
     await callback_query.answer("🔄 تم التحديث مع الاحتفاظ بوضع السحب المختار.")
     await show_start_message(client, actual_user_id, callback_query.from_user.first_name)
 
