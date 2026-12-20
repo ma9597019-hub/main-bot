@@ -2522,6 +2522,13 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 text = _progress_card("جاري السحب المتعدد 🚀", stats["done"], total, unit="count", extra=extra)
             await safe_edit_text(status_msg, text, cancel_markup)
 
+        def _track_file(dest_path):
+            """سجّل ملفات هذه العملية بالذات (حتى لو نفس المسار نزل في محاولة سابقة)."""
+            sp = str(dest_path)
+            stats.setdefault("new_files", []).append(sp)
+            if user_id in users and sp not in users[user_id]["files"]:
+                users[user_id]["files"].append(sp)
+
         async def process_zip(msg):
             if cancel_event.is_set():
                 return
@@ -2541,8 +2548,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         await fast_download(fetch_client, msg, dest_path, progress=_cb)
                         stats["inflight"].pop(mid, None)
                         stats["dl_done"] += sz
-                        if user_id in users:
-                            users[user_id]["files"].append(str(dest_path))
+                        _track_file(dest_path)
                         # تأخير عشوائي بشري بين كل تحميل (0.5 ~ 1.1 ثانية)
                         await asyncio.sleep(0.3 + random.uniform(0.2, 0.8))
                 else:
@@ -2551,8 +2557,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         dest_path = build_original_dest(folder, mid, f"message_{mid}.txt")
                         dest_path.parent.mkdir(parents=True, exist_ok=True)
                         await asyncio.to_thread(dest_path.write_text, text_content, "utf-8")
-                        if user_id in users:
-                            users[user_id]["files"].append(str(dest_path))
+                        _track_file(dest_path)
             except asyncio.CancelledError:
                 if cancel_event.is_set():
                     stats["inflight"].pop(mid, None)
@@ -2798,19 +2803,20 @@ async def run_message_range_download(client, message, first_link, last_link, for
         else:
             auto_repack = bool(users.get(user_id, {}).pop("auto_repack_download", False))
             if auto_repack:
-                downloaded = [
-                    Path(x) for x in users.get(user_id, {}).get("files", [])
-                    if Path(x).is_file() and str(x) not in auto_repack_existing
-                ]
-                archives = [x for x in downloaded if detect_archive_type(x.name)]
+                # ملفات هذه العملية فقط (بدون الاعتماد على مقارنة مسارات المحاولات السابقة)
+                downloaded = [Path(x) for x in dict.fromkeys(stats.get("new_files", [])) if Path(x).is_file()]
+                archives = [x for x in downloaded if detect_archive_type_any(x)]
                 if len(archives) != 1:
+                    names = "\n".join(f"• `{x.name}`" for x in downloaded[:8]) or "• (لا توجد ملفات)"
                     await safe_edit_text(status_msg,
                         "⚠️ اكتمل السحب، لكن يلزم وجود أرشيف واحد فقط داخل الرسائل. "
-                        f"تم العثور على {len(archives)} أرشيف. الملفات التي تم تنزيلها ما زالت محفوظة.",
+                        f"تم العثور على {len(archives)} أرشيف.\n\n"
+                        f"الملفات التي نزلت في هذه العملية:\n{names}\n\n"
+                        "الملفات المنزّلة ما زالت محفوظة.",
                         build_keyboard(user_id))
                 else:
                     archive = archives[0]
-                    ext = detect_archive_type(archive.name)
+                    ext = detect_archive_type_any(archive)
                     try:
                         needs_pwd = await asyncio.to_thread(archive_needs_password, archive, ext)
                     except Exception:
@@ -2864,6 +2870,24 @@ def detect_archive_type(file_name):
     ext = Path(file_name).suffix.lower()
     if ext in SUPPORTED_ARCHIVE_EXTS:
         return ext
+    return None
+
+def detect_archive_type_any(path):
+    """يتعرف على الأرشيف بالامتداد، وإلا بالتوقيع الداخلي للملف (لو الاسم بدون امتداد واضح)."""
+    ext = detect_archive_type(Path(path).name)
+    if ext:
+        return ext
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+    except Exception:
+        return None
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return ".zip"
+    if head.startswith(b"Rar!\x1a\x07"):
+        return ".rar"
+    if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return ".7z"
     return None
 
 def archive_needs_password(archive_path, ext):
