@@ -191,7 +191,8 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
 
 # عدد أجزاء التحميل المتوازي. يجب أن يكون حد النقل المتزامن في Pyrogram أكبر منه،
 # وإلا كل الأجزاء تقف في طابور سيمافور واحد وتبقى السرعة بطيئة.
-_DL_PARTS_ENV = max(1, int(os.getenv("PARALLEL_DL_PARTS", "3")))
+# 1 = التحميل المتوازي متوقف (تحميل عادي متسلسل). ارفعه من Railway Variables فقط لو أردت التجربة.
+_DL_PARTS_ENV = max(1, int(os.getenv("PARALLEL_DL_PARTS", "1")))
 _MAX_TX = max(4, _DL_PARTS_ENV + 1)
 
 bot = Client(
