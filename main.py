@@ -191,7 +191,7 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
 
 # عدد أجزاء التحميل المتوازي. يجب أن يكون حد النقل المتزامن في Pyrogram أكبر منه،
 # وإلا كل الأجزاء تقف في طابور سيمافور واحد وتبقى السرعة بطيئة.
-_DL_PARTS_ENV = max(1, int(os.getenv("PARALLEL_DL_PARTS", "6")))
+_DL_PARTS_ENV = max(1, int(os.getenv("PARALLEL_DL_PARTS", "3")))
 _MAX_TX = max(4, _DL_PARTS_ENV + 1)
 
 bot = Client(
@@ -2040,6 +2040,8 @@ CHUNK_SIZE = 1024 * 1024               # حجم القطعة في Pyrogram strea
 WRITE_BUFFER_BYTES = 8 * 1024 * 1024   # حجم المخزن المؤقت قبل الكتابة على الديسك لكل جزء
 WORKER_START_DELAY = 0.15              # تأخير بسيط بين بدء الأجزاء لتفادي FloodWait
 
+DL_STATE = {"flood_until": 0.0}
+
 async def _parallel_download(fetch_client, msg, dest, size, progress=None):
     """تحميل ملف واحد على عدة أجزاء متوازية بـ stream_media (قطع 1 MiB، offset بالقطع)."""
     dest = Path(dest)
@@ -2083,6 +2085,13 @@ async def _parallel_download(fetch_client, msg, dest, size, progress=None):
                 got[0] = max(0, got[0] - local)
                 wait = max(1, int(getattr(e, "value", 10))) + 1
                 print(f"⏳ FloodWait {wait}s أثناء التحميل المتوازي")
+                if wait > 900:
+                    # لا ننام ساعات بصمت: نوقف ونُعلم المستخدم بالسبب الحقيقي.
+                    raise RuntimeError(
+                        f"Telegram فرض انتظار {wait // 60} دقيقة على التحميل (FloodWait). "
+                        "قلّل PARALLEL_DL_PARTS في Railway وجرّب بعد انتهاء المدة."
+                    ) from e
+                DL_STATE["flood_until"] = time.time() + wait
                 if attempt == retries - 1:
                     raise RuntimeError("تكرر FloodWait أثناء التنزيل؛ أوقفت العملية لحماية الحساب.") from e
                 await asyncio.sleep(wait)
@@ -2577,6 +2586,11 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 extra = f"📬 الرسائل: `{stats['done']} / {total}`"
                 if stats["current"]:
                     extra += f"\n▪️ الحالي: `{stats['current']}`"
+                _left = DL_STATE["flood_until"] - now
+                if _left > 0:
+                    extra += f"\n⏳ Telegram طلب انتظار {int(_left)} ثانية (حماية من كثرة الطلبات)"
+                elif speed < 500 * 1024 and now - (stats["t0"] or now) > 20:
+                    extra += "\n⚠️ السرعة بطيئة" + ("" if TGCRYPTO_OK else " — TgCrypto غير مثبت على السيرفر!")
                 text = _progress_card("جودة أصلية — بث مباشر ⚡", got, stats["dl_total"], speed, eta, "bytes", extra)
             else:
                 extra = f"▪️ الحالي: `{stats['current']}`" if stats["current"] else ""
