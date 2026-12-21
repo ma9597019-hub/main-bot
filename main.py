@@ -194,6 +194,22 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
 # 1 = التحميل المتوازي متوقف (تحميل عادي متسلسل). ارفعه من Railway Variables فقط لو أردت التجربة.
 _DL_PARTS_ENV = max(1, int(os.getenv("PARALLEL_DL_PARTS", "1")))
 _MAX_TX = max(4, _DL_PARTS_ENV + 1)
+# FloodWait أقصر من هذه المدة (بالثواني) يتعامل معه Pyrogram تلقائياً بالنوم ثم إعادة نفس الطلب،
+# فيكمل التحميل من نفس المكان. الافتراضي في Pyrogram هو 10 ثوانٍ فقط، فكان FloodWait مثل 14 ثانية
+# يصل للكود ويُعاد تحميل الملف كله من الصفر (وهذا يضخّم زمن ملف 3 GB إلى ساعات).
+SLEEP_THRESHOLD = int(os.getenv("TG_SLEEP_THRESHOLD", "300"))
+
+# عيب في Pyrogram 2.0.x: عند إعادة المحاولة بعد TimeoutError/OSError، دالة Session.invoke تستدعي نفسها
+# بدون تمرير sleep_threshold، فيرجع للقيمة الافتراضية (10 ث) ويصل FloodWait أقصر من 300 ث للكود.
+# نرفع الافتراضي نفسه حتى تنتظر المكتبة وتكمل نفس الطلب بدل أن تفشل وتعيد الملف من الصفر.
+try:
+    from pyrogram.session import Session as _PySession
+    _defaults = list(_PySession.invoke.__defaults__ or ())
+    if _defaults:
+        _defaults[-1] = SLEEP_THRESHOLD
+        _PySession.invoke.__defaults__ = tuple(_defaults)
+except Exception as _e:
+    print(f"⚠️ لم يتم ضبط sleep_threshold الافتراضي في Pyrogram: {_e}")
 
 bot = Client(
     "file_zip_bot",
@@ -202,7 +218,7 @@ bot = Client(
     bot_token=BOT_TOKEN,
     workers=8,
     max_concurrent_transmissions=_MAX_TX,
-    sleep_threshold=30
+    sleep_threshold=SLEEP_THRESHOLD
 )
 
 # Railway: mount a persistent Volume at /data and set DATA_DIR=/data.
@@ -930,7 +946,7 @@ async def get_user_client(user_id):
         api_hash=API_HASH,
         workers=2,
         max_concurrent_transmissions=_MAX_TX,
-        sleep_threshold=30
+        sleep_threshold=SLEEP_THRESHOLD
     )
     try:
         await asyncio.wait_for(cli.connect(), timeout=20)
@@ -1525,7 +1541,7 @@ async def handle_text(client, message):
             api_hash=API_HASH,
             workers=2,
             max_concurrent_transmissions=_MAX_TX,
-            sleep_threshold=30,
+            sleep_threshold=SLEEP_THRESHOLD,
             lang_code="ar",
         )
 
