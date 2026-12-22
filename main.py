@@ -2055,9 +2055,23 @@ PARALLEL_PARTS = _DL_PARTS_ENV
 PARALLEL_MIN_SIZE = int(os.getenv("PARALLEL_DL_MIN_MB", "8")) * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024               # حجم القطعة في Pyrogram stream_media (ثابت 1 MiB)
 WRITE_BUFFER_BYTES = 8 * 1024 * 1024   # حجم المخزن المؤقت قبل الكتابة على الديسك لكل جزء
-WORKER_START_DELAY = 0.15              # تأخير بسيط بين بدء الأجزاء لتفادي FloodWait
+WORKER_START_DELAY = 0                 # بدون تأخير بين بدء الأجزاء
 
 DL_STATE = {"flood_until": 0.0}
+
+
+class _FloodLogHandler(logging.Handler):
+    """Pyrogram ينتظر FloodWait القصير تلقائياً ويكتفي بتسجيله؛ نلتقطه لنعرضه على بطاقة التقدم."""
+    def emit(self, record):
+        try:
+            m = re.search(r"Waiting for (\d+(?:\.\d+)?) seconds before continuing", record.getMessage())
+            if m:
+                DL_STATE["flood_until"] = time.time() + float(m.group(1))
+                print(f"⏳ Telegram طلب الانتظار {m.group(1)} ثانية (ينتظر تلقائياً ثم يكمل)")
+        except Exception:
+            pass
+
+logging.getLogger("pyrogram.session.session").addHandler(_FloodLogHandler())
 
 async def _parallel_download(fetch_client, msg, dest, size, progress=None):
     """تحميل ملف واحد على عدة أجزاء متوازية بـ stream_media (قطع 1 MiB، offset بالقطع)."""
@@ -2456,12 +2470,12 @@ async def download_and_send(client, fetch_client, msg, user_id, folder, status_m
     # None تعني رسالة فارغة/خدمية/نوع غير قابل للإرسال، وليست خطأ تنزيل.
     return None
 
-SEND_DELAY = 1.5                # إيقاع محافظ لتقليل ضغط الطلبات
+SEND_DELAY = 0                  # بدون تأخير اصطناعي بين الإرسال
 DOWNLOAD_AHEAD = 2              # تقليل التحميل المسبق
 
 DOWNLOAD_CONCURRENCY = 1        # عملية تنزيل واحدة في المرة
 COPY_CONCURRENCY = 1            # عملية نسخ واحدة في المرة
-BATCH_SIZE = 10                 # دفعات أصغر لتقليل الضغط
+BATCH_SIZE = 50                 # دفعات أكبر = طلبات أقل لجلب الرسائل
 
 MEDIA_ATTRS = ("document", "video", "photo", "audio", "voice", "animation", "video_note", "sticker")
 
@@ -2510,9 +2524,6 @@ async def fetch_messages_batched(fetch_client, chat_target, ids, cancel_event, o
                 await on_progress(min(i + BATCH_SIZE, len(ids)), len(ids))
             except Exception:
                 pass
-        # تأخير عشوائي بين كل batch لتجنب حظر الحساب
-        if i + BATCH_SIZE < len(ids):
-            await asyncio.sleep(random.uniform(0.5, 1.5))
     return result
 
 @serialize_user_operation
@@ -2641,8 +2652,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                         stats["inflight"].pop(mid, None)
                         stats["dl_done"] += sz
                         _track_file(dest_path)
-                        # تأخير عشوائي بشري بين كل تحميل (0.5 ~ 1.1 ثانية)
-                        await asyncio.sleep(0.3 + random.uniform(0.2, 0.8))
                 else:
                     text_content = msg.text or msg.caption or ""
                     if text_content:
@@ -2745,7 +2754,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                     return valid_msgs[i:]
                 stats["done"] += len(chunk)
                 await report()
-                await asyncio.sleep(0.5)
             users[user_id]["ignore_until"] = time.time() + 20
             return []
 
@@ -2810,9 +2818,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                                     stats["failed"] += 1
                                     stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
                             stats["done"] += 1
-                            await asyncio.sleep(pace[0])
                     await report()
-                    await asyncio.sleep(0.5)
             else:
                 async def process_direct(msg):
                     if cancel_event.is_set():
@@ -2857,8 +2863,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
                                     send_file_with_split(client, user_id, path, file_name, msg, status_msg=None),
                                     ITEM_TIMEOUT
                                 ))
-                        # تأخير عشوائي بشري بين كل إرسال (0.5 ~ 1.5 ثانية)
-                        await asyncio.sleep(pace[0] + random.uniform(0.3, 1.0))
                     except Exception as e:
                         stats["failed"] += 1
                         stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
