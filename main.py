@@ -192,8 +192,8 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
 # عدد أجزاء التحميل المتوازي. يجب أن يكون حد النقل المتزامن في Pyrogram أكبر منه،
 # وإلا كل الأجزاء تقف في طابور سيمافور واحد وتبقى السرعة بطيئة.
 # 1 = التحميل المتوازي متوقف (تحميل عادي متسلسل). ارفعه من Railway Variables فقط لو أردت التجربة.
-_DL_PARTS_ENV = max(1, min(6, int(os.getenv("PARALLEL_DL_PARTS", "4"))))
-_MAX_TX = max(8, _DL_PARTS_ENV + 2)
+_DL_PARTS_ENV = max(1, min(6, int(os.getenv("PARALLEL_DL_PARTS", "1"))))
+_MAX_TX = max(4, _DL_PARTS_ENV + 1)
 # FloodWait أقصر من هذه المدة (بالثواني) يتعامل معه Pyrogram تلقائياً بالنوم ثم إعادة نفس الطلب،
 # فيكمل التحميل من نفس المكان. الافتراضي في Pyrogram هو 10 ثوانٍ فقط، فكان FloodWait مثل 14 ثانية
 # يصل للكود ويُعاد تحميل الملف كله من الصفر (وهذا يضخّم زمن ملف 3 GB إلى ساعات).
@@ -357,7 +357,7 @@ class Progress:
         now = time.time()
         elapsed = now - self.start_time
         self.samples.append((now, current))
-        self.samples = [x for x in self.samples if now - x[0] <= 10]
+        self.samples = [x for x in self.samples if now - x[0] <= 15]
         t0, c0 = self.samples[0]
         if now - t0 >= 2 and current > c0:
             speed = (current - c0) / (now - t0)
@@ -2054,8 +2054,8 @@ async def run_single_download(client, message, channel_c, channel_username, mess
 PARALLEL_PARTS = _DL_PARTS_ENV
 PARALLEL_MIN_SIZE = int(os.getenv("PARALLEL_DL_MIN_MB", "8")) * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024               # حجم القطعة في Pyrogram stream_media (ثابت 1 MiB)
-WRITE_BUFFER_BYTES = 4 * 1024 * 1024   # حجم المخزن المؤقت قبل الكتابة على الديسك لكل جزء
-WORKER_START_DELAY = 0.05              # فاصل بسيط لتقليل اندفاع الاتصالات في نفس اللحظة
+WRITE_BUFFER_BYTES = 8 * 1024 * 1024   # حجم المخزن المؤقت قبل الكتابة على الديسك لكل جزء
+WORKER_START_DELAY = 0                 # بدون تأخير بين بدء الأجزاء
 
 DL_STATE = {"flood_until": 0.0}
 
@@ -3194,10 +3194,10 @@ async def receive_archive_file(client, message):
     task_id = f"{user_id}_archdl_{int(time.time() * 1000)}"
     progress_dl = Progress(status_msg, task_id, title=f"تحميل {ext_label} ⬇️", file_name=file_name)
     try:
-        # مرّر المجلد إلى Pyrogram بدل المسار النهائي؛ في بعض الإصدارات
-        # ينشئ Pyrogram ملفاً وسيطاً بلاحقة .temp ثم يعيد تسميته.
-        downloaded_path = await fast_download(
-            client, message, archive_path, progress=progress_dl
+        # استخدم تنزيل Pyrogram الأصلي للأرشيفات؛ كان أكثر استقرارًا قبل تفعيل
+        # تقسيم الملف إلى عدة طلبات متوازية، ويكمل إدارة القطع وإعادة المحاولة داخليًا.
+        downloaded_path = await client.download_media(
+            message=message, file_name=str(job_dir) + "/", progress=progress_dl
         )
         if not downloaded_path:
             raise RuntimeError("Telegram لم يُرجع مسار الملف بعد التنزيل.")
