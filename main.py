@@ -165,6 +165,15 @@ from pyrogram.errors import (
     AuthKeyUnregistered, SessionRevoked, SessionExpired, UserDeactivated, FloodWait
 )
 
+# بث الملفات الكبيرة بالتوازي مع التحميل (مع رجوع تلقائي للطريقة المحلية عند الفشل).
+try:
+    from stream_relay import stream_relay, can_stream
+    STREAM_RELAY_OK = True
+except Exception as _stream_import_error:
+    stream_relay = None
+    STREAM_RELAY_OK = False
+    print(f"⚠️ Stream Relay غير متاح؛ سيتم استخدام التحميل التقليدي: {_stream_import_error}")
+
 try:
     import tgcrypto  # noqa: F401
     TGCRYPTO_OK = True
@@ -175,7 +184,7 @@ except ImportError:
     print("❌ TgCrypto غير مثبت!")
     print("   بدونه السرعة ~77-200 KB/s فقط!")
     print("   لتفعيل السرعة الكاملة شغّل:")
-    print("   أضف TgCrypto إلى requirements.txt أو ثبّته أثناء مرحلة Build: pip install -U TgCrypto")
+    print("   pip install tgcrypto")
     print("=" * 60)
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
@@ -192,7 +201,7 @@ if not all([BOT_TOKEN, API_ID, API_HASH]):
 # عدد أجزاء التحميل المتوازي. يجب أن يكون حد النقل المتزامن في Pyrogram أكبر منه،
 # وإلا كل الأجزاء تقف في طابور سيمافور واحد وتبقى السرعة بطيئة.
 # 1 = التحميل المتوازي متوقف (تحميل عادي متسلسل). ارفعه من Railway Variables فقط لو أردت التجربة.
-_DL_PARTS_ENV = max(1, min(6, int(os.getenv("PARALLEL_DL_PARTS", "1"))))
+_DL_PARTS_ENV = max(1, int(os.getenv("PARALLEL_DL_PARTS", "1")))
 _MAX_TX = max(4, _DL_PARTS_ENV + 1)
 # FloodWait أقصر من هذه المدة (بالثواني) يتعامل معه Pyrogram تلقائياً بالنوم ثم إعادة نفس الطلب،
 # فيكمل التحميل من نفس المكان. الافتراضي في Pyrogram هو 10 ثوانٍ فقط، فكان FloodWait مثل 14 ثانية
@@ -2425,7 +2434,16 @@ async def download_and_send(client, fetch_client, msg, user_id, folder, status_m
         path = None
         try:
             if status_msg is not None:
-                dl_prog = Progress(status_msg, f"{user_id}_single_{int(time.time())}", title="تحميل ⬇️", file_name=file_name)
+                dl_prog = Progress(status_msg, f"{user_id}_single_{int(time.time())}", title="تحميل + رفع مباشر 🚀", file_name=file_name)
+            # جرّب البث للملفات المناسبة؛ عند أي فشل تقني نرجع للمسار الأصلي.
+            if STREAM_RELAY_OK and can_stream(msg):
+                try:
+                    await stream_relay(fetch_client, client, msg, user_id, progress=dl_prog)
+                    return True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as stream_error:
+                    print(f"⚠️ فشل Stream Relay ({type(stream_error).__name__}: {stream_error}) — رجوع للتحميل المحلي.")
             path = await fast_download(fetch_client, msg, dest, progress=dl_prog)
             path = path or str(dest)
             if dl_prog:
@@ -2852,17 +2870,33 @@ async def run_message_range_download(client, message, first_link, last_link, for
                                 dest = build_original_dest(folder, msg.id, file_name)
                                 def _cb(cur, tot, _mid=msg.id):
                                     stats["inflight"][_mid] = cur
-                                res = await asyncio.wait_for(
-                                    fast_download(fetch_client, msg, dest, progress=_cb), ITEM_TIMEOUT
-                                )
-                                stats["inflight"].pop(msg.id, None)
-                                stats["dl_done"] += get_media_size(msg) or 0
-                                path = res or str(dest)
-                                # إرسال مع تقسيم تلقائي لو الملف أكبر من 2 GB
-                                await with_flood(lambda: asyncio.wait_for(
-                                    send_file_with_split(client, user_id, path, file_name, msg, status_msg=None),
-                                    ITEM_TIMEOUT
-                                ))
+                                streamed = False
+                                if STREAM_RELAY_OK and can_stream(msg):
+                                    try:
+                                        await with_flood(lambda: asyncio.wait_for(
+                                            stream_relay(fetch_client, client, msg, user_id, progress=_cb),
+                                            ITEM_TIMEOUT
+                                        ))
+                                        streamed = True
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception as stream_error:
+                                        print(f"⚠️ فشل Stream Relay للرسالة {msg.id} ({type(stream_error).__name__}: {stream_error}) — رجوع للتحميل المحلي.")
+                                if streamed:
+                                    stats["inflight"].pop(msg.id, None)
+                                    stats["dl_done"] += get_media_size(msg) or 0
+                                else:
+                                    res = await asyncio.wait_for(
+                                        fast_download(fetch_client, msg, dest, progress=_cb), ITEM_TIMEOUT
+                                    )
+                                    stats["inflight"].pop(msg.id, None)
+                                    stats["dl_done"] += get_media_size(msg) or 0
+                                    path = res or str(dest)
+                                    # إرسال مع تقسيم تلقائي لو الملف أكبر من 2 GB
+                                    await with_flood(lambda: asyncio.wait_for(
+                                        send_file_with_split(client, user_id, path, file_name, msg, status_msg=None),
+                                        ITEM_TIMEOUT
+                                    ))
                     except Exception as e:
                         stats["failed"] += 1
                         stats["last_error"] = f"{type(e).__name__}: {str(e)[:120]}"
@@ -3019,133 +3053,91 @@ def find_7z_binary():
     return shutil.which("7zz") or shutil.which("7z") or shutil.which("7za")
 
 
-def _archive_volume_hint(archive_path):
-    """اكتشاف أسماء الأجزاء الشائعة للأرشيفات متعددة الأجزاء."""
-    name = Path(archive_path).name
-    patterns = (
-        (r"(?i)^(.*\.(?:7z|zip))\.(\d{3,})$", 2),
-        (r"(?i)^(.*)\.part(\d+)\.rar$", 2),
-        (r"(?i)^(.*)\.r(\d{2})$", 2),
-    )
-    for pattern, group in patterns:
-        match = re.match(pattern, name)
-        if not match:
-            continue
-        number = int(match.group(group))
-        if number > 1 or (pattern.endswith(r"\.r(\d{2})$") and number >= 0):
-            return (
-                "يبدو أن الملف المرفوع جزء من أرشيف مُقسّم، وليس الجزء الأول. "
-                "ارفع الجزء الأول (مثل .7z.001 أو .part1.rar أو ملف .rar الأساسي) "
-                "مع جميع الأجزاء الأخرى، ولا تغيّر أسماء الملفات."
-            )
-    return None
-
-
 def extract_with_7z(archive_path, extract_dir, password=None):
-    """فك الأرشيف بمحرك 7-Zip مع إرجاع تشخيص واضح عند توقف العملية."""
+    """فك الأرشيف بمحرك 7-Zip لدعم طرق الضغط التي لا تدعمها zipfile."""
     binary = find_7z_binary()
     if not binary:
         raise FileNotFoundError("برنامج 7-Zip غير مثبت على السيرفر")
-
-    archive_path = Path(archive_path).resolve()
-    extract_dir = Path(extract_dir).resolve()
-    cmd = [binary, "x", str(archive_path), f"-o{extract_dir}", "-y", "-bd", "-bb1", "-sccUTF-8"]
+    cmd = [binary, "x", str(archive_path), f"-o{extract_dir}", "-y", "-bd", "-bb0"]
     if password:
         cmd.append(f"-p{password}")
-
-    try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, errors="replace",
-            timeout=60 * 60, check=False
-        )
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError("انتهت مهلة فك الضغط بعد ساعة؛ قد يكون الأرشيف كبيرًا أو القرص بطيئًا.") from error
-
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60 * 60)
     if result.returncode != 0:
+        # لا نعرض كلمة المرور أو تفاصيل قد تحتوي بيانات حساسة.
         details = (result.stderr or result.stdout or "").strip()
-        details = details[-1600:] if details else "7-Zip لم يُرجع تفاصيل عن سبب الفشل."
-        if "Break signaled" in details or result.returncode in (-2, 130):
-            raise RuntimeError(
-                "عملية 7-Zip توقفت قبل اكتمال فك الضغط (Break signaled). "
-                "قد يكون التنفيذ أُوقف أو انقطع أثناء المعالجة. أعد المحاولة، "
-                "وتأكد من اكتمال تنزيل الملف وتوفر مساحة كافية. "
-                f"رمز الخروج: {result.returncode}."
-            )
-        raise RuntimeError(f"7-Zip exit code {result.returncode}: {details}")
+        details = details[-1200:] if details else "7-Zip لم يتمكن من فك الأرشيف."
+        raise RuntimeError(details)
 
 
 async def extract_archive(archive_path, extract_dir, ext, password=None):
-    """فك ZIP/RAR/7z، مع كشف الأجزاء غير الأولى ومنع fallback المضلل."""
+    """فك ZIP/RAR/7z باستخدام 7-Zip أولاً ثم المكتبات كحل احتياطي."""
     extract_dir = Path(extract_dir)
-    archive_path = Path(archive_path)
     extract_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = Path(archive_path)
     pwd = password.encode() if password else None
 
-    volume_hint = _archive_volume_hint(archive_path)
-    if volume_hint:
-        raise RuntimeError(volume_hint)
-
-    binary = find_7z_binary()
-    seven_zip_error = None
-    if binary:
+    # 7-Zip يدعم طرق ضغط أكثر من zipfile، لذلك نجربه أولاً لكل الصيغ.
+    if find_7z_binary():
         try:
             await asyncio.to_thread(extract_with_7z, archive_path, extract_dir, password)
             return
-        except Exception as error:
-            seven_zip_error = error
+        except Exception as seven_zip_error:
+            # جرّب المكتبة المناسبة كحل احتياطي قبل إرجاع الخطأ.
             shutil.rmtree(extract_dir, ignore_errors=True)
             extract_dir.mkdir(parents=True, exist_ok=True)
+            fallback_error = None
+            try:
+                if ext == ".zip":
+                    def _do_zip():
+                        with zipfile.ZipFile(archive_path, "r") as zf:
+                            zf.extractall(extract_dir, pwd=pwd)
+                    await asyncio.to_thread(_do_zip)
+                    return
+                elif ext == ".7z" and PY7ZR_OK:
+                    def _do_7z():
+                        with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
+                            sz.extractall(extract_dir)
+                    await asyncio.to_thread(_do_7z)
+                    return
+                elif ext == ".rar" and RARFILE_OK:
+                    def _do_rar():
+                        with rarfile.RarFile(archive_path) as rf:
+                            if password:
+                                rf.setpassword(password)
+                            rf.extractall(extract_dir)
+                    await asyncio.to_thread(_do_rar)
+                    return
+            except Exception as error:
+                fallback_error = error
+            raise RuntimeError(
+                f"فشل 7-Zip والمكتبة الاحتياطية. 7-Zip: {seven_zip_error}; "
+                f"المكتبة: {fallback_error or 'لا توجد مكتبة احتياطية مناسبة'}"
+            )
 
-    # المكتبات الاحتياطية لا تتعامل كلها مع الأرشيفات متعددة الأجزاء.
-    # لو ظهر خطأ volume من py7zr، نعرض السبب الحقيقي بدل رسالة فشل عامة.
-    fallback_error = None
-    try:
-        if ext == ".zip":
-            def _do_zip():
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    bad_member = zf.testzip()
-                    if bad_member:
-                        raise RuntimeError(f"ملف تالف داخل الأرشيف: {bad_member}")
-                    zf.extractall(extract_dir, pwd=pwd)
-            await asyncio.to_thread(_do_zip)
-            return
-        elif ext == ".7z" and PY7ZR_OK:
-            def _do_7z():
-                with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
-                    sz.extractall(extract_dir)
-            await asyncio.to_thread(_do_7z)
-            return
-        elif ext == ".rar" and RARFILE_OK:
-            def _do_rar():
-                with rarfile.RarFile(archive_path) as rf:
-                    if password:
-                        rf.setpassword(password)
-                    rf.extractall(extract_dir)
-            await asyncio.to_thread(_do_rar)
-            return
-        elif ext not in {".zip", ".7z", ".rar"}:
-            raise ValueError(f"صيغة غير مدعومة: {ext}")
-        elif ext == ".7z" and not PY7ZR_OK:
-            raise RuntimeError("مكتبة py7zr غير مثبتة.")
-        elif ext == ".rar" and not RARFILE_OK:
-            raise RuntimeError("مكتبة rarfile غير مثبتة.")
-    except Exception as error:
-        fallback_error = error
-
-    error_text = str(fallback_error or seven_zip_error or "سبب غير معروف")
-    if "Need to start from first volume" in error_text or "first volume" in error_text.lower():
-        raise RuntimeError(
-            "الأرشيف متعدد الأجزاء، والملف الذي وصل للبوت ليس بداية الأرشيف. "
-            "لا يمكن فك الجزء الحالي منفردًا. ارفع الجزء الأول وجميع الأجزاء "
-            "بنفس أسمائها، أو أعد تجميع الأجزاء على جهازك ثم أرسل الأرشيف كاملًا."
-        )
-
-    if seven_zip_error:
-        raise RuntimeError(
-            f"تعذر فك الأرشيف. 7-Zip: {seven_zip_error}; "
-            f"المحاولة الاحتياطية: {fallback_error or 'لم تتوفر مكتبة مناسبة' }"
-        )
-    raise RuntimeError(f"تعذر فك الأرشيف باستخدام المكتبة المتاحة: {error_text}")
+    # عند عدم تثبيت 7-Zip نستخدم المكتبات الحالية.
+    if ext == ".zip":
+        def _do_zip():
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(extract_dir, pwd=pwd)
+        await asyncio.to_thread(_do_zip)
+    elif ext == ".7z":
+        if not PY7ZR_OK:
+            raise RuntimeError("مكتبة py7zr غير مثبتة، وبرنامج 7-Zip غير موجود على السيرفر.")
+        def _do_7z():
+            with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
+                sz.extractall(extract_dir)
+        await asyncio.to_thread(_do_7z)
+    elif ext == ".rar":
+        if not RARFILE_OK:
+            raise RuntimeError("مكتبة rarfile غير مثبتة، وبرنامج 7-Zip غير موجود على السيرفر.")
+        def _do_rar():
+            with rarfile.RarFile(archive_path) as rf:
+                if password:
+                    rf.setpassword(password)
+                rf.extractall(extract_dir)
+        await asyncio.to_thread(_do_rar)
+    else:
+        raise ValueError(f"صيغة غير مدعومة: {ext}")
 
 @bot.on_callback_query(filters.regex(r"^repack_archive_help$"))
 async def repack_archive_help_callback(client, callback_query):
@@ -3194,8 +3186,8 @@ async def receive_archive_file(client, message):
     task_id = f"{user_id}_archdl_{int(time.time() * 1000)}"
     progress_dl = Progress(status_msg, task_id, title=f"تحميل {ext_label} ⬇️", file_name=file_name)
     try:
-        # استخدم تنزيل Pyrogram الأصلي للأرشيفات؛ كان أكثر استقرارًا قبل تفعيل
-        # تقسيم الملف إلى عدة طلبات متوازية، ويكمل إدارة القطع وإعادة المحاولة داخليًا.
+        # مرّر المجلد إلى Pyrogram بدل المسار النهائي؛ في بعض الإصدارات
+        # ينشئ Pyrogram ملفاً وسيطاً بلاحقة .temp ثم يعيد تسميته.
         downloaded_path = await client.download_media(
             message=message, file_name=str(job_dir) + "/", progress=progress_dl
         )
