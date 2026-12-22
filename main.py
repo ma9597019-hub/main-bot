@@ -3019,91 +3019,133 @@ def find_7z_binary():
     return shutil.which("7zz") or shutil.which("7z") or shutil.which("7za")
 
 
+def _archive_volume_hint(archive_path):
+    """اكتشاف أسماء الأجزاء الشائعة للأرشيفات متعددة الأجزاء."""
+    name = Path(archive_path).name
+    patterns = (
+        (r"(?i)^(.*\.(?:7z|zip))\.(\d{3,})$", 2),
+        (r"(?i)^(.*)\.part(\d+)\.rar$", 2),
+        (r"(?i)^(.*)\.r(\d{2})$", 2),
+    )
+    for pattern, group in patterns:
+        match = re.match(pattern, name)
+        if not match:
+            continue
+        number = int(match.group(group))
+        if number > 1 or (pattern.endswith(r"\.r(\d{2})$") and number >= 0):
+            return (
+                "يبدو أن الملف المرفوع جزء من أرشيف مُقسّم، وليس الجزء الأول. "
+                "ارفع الجزء الأول (مثل .7z.001 أو .part1.rar أو ملف .rar الأساسي) "
+                "مع جميع الأجزاء الأخرى، ولا تغيّر أسماء الملفات."
+            )
+    return None
+
+
 def extract_with_7z(archive_path, extract_dir, password=None):
-    """فك الأرشيف بمحرك 7-Zip لدعم طرق الضغط التي لا تدعمها zipfile."""
+    """فك الأرشيف بمحرك 7-Zip مع إرجاع تشخيص واضح عند توقف العملية."""
     binary = find_7z_binary()
     if not binary:
         raise FileNotFoundError("برنامج 7-Zip غير مثبت على السيرفر")
-    cmd = [binary, "x", str(archive_path), f"-o{extract_dir}", "-y", "-bd", "-bb0"]
+
+    archive_path = Path(archive_path).resolve()
+    extract_dir = Path(extract_dir).resolve()
+    cmd = [binary, "x", str(archive_path), f"-o{extract_dir}", "-y", "-bd", "-bb1", "-sccUTF-8"]
     if password:
         cmd.append(f"-p{password}")
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60 * 60)
+
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace",
+            timeout=60 * 60, check=False
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("انتهت مهلة فك الضغط بعد ساعة؛ قد يكون الأرشيف كبيرًا أو القرص بطيئًا.") from error
+
     if result.returncode != 0:
-        # لا نعرض كلمة المرور أو تفاصيل قد تحتوي بيانات حساسة.
         details = (result.stderr or result.stdout or "").strip()
-        details = details[-1200:] if details else "7-Zip لم يتمكن من فك الأرشيف."
-        raise RuntimeError(details)
+        details = details[-1600:] if details else "7-Zip لم يُرجع تفاصيل عن سبب الفشل."
+        if "Break signaled" in details or result.returncode in (-2, 130):
+            raise RuntimeError(
+                "عملية 7-Zip توقفت قبل اكتمال فك الضغط (Break signaled). "
+                "قد يكون التنفيذ أُوقف أو انقطع أثناء المعالجة. أعد المحاولة، "
+                "وتأكد من اكتمال تنزيل الملف وتوفر مساحة كافية. "
+                f"رمز الخروج: {result.returncode}."
+            )
+        raise RuntimeError(f"7-Zip exit code {result.returncode}: {details}")
 
 
 async def extract_archive(archive_path, extract_dir, ext, password=None):
-    """فك ZIP/RAR/7z باستخدام 7-Zip أولاً ثم المكتبات كحل احتياطي."""
+    """فك ZIP/RAR/7z، مع كشف الأجزاء غير الأولى ومنع fallback المضلل."""
     extract_dir = Path(extract_dir)
-    extract_dir.mkdir(parents=True, exist_ok=True)
     archive_path = Path(archive_path)
+    extract_dir.mkdir(parents=True, exist_ok=True)
     pwd = password.encode() if password else None
 
-    # 7-Zip يدعم طرق ضغط أكثر من zipfile، لذلك نجربه أولاً لكل الصيغ.
-    if find_7z_binary():
+    volume_hint = _archive_volume_hint(archive_path)
+    if volume_hint:
+        raise RuntimeError(volume_hint)
+
+    binary = find_7z_binary()
+    seven_zip_error = None
+    if binary:
         try:
             await asyncio.to_thread(extract_with_7z, archive_path, extract_dir, password)
             return
-        except Exception as seven_zip_error:
-            # جرّب المكتبة المناسبة كحل احتياطي قبل إرجاع الخطأ.
+        except Exception as error:
+            seven_zip_error = error
             shutil.rmtree(extract_dir, ignore_errors=True)
             extract_dir.mkdir(parents=True, exist_ok=True)
-            fallback_error = None
-            try:
-                if ext == ".zip":
-                    def _do_zip():
-                        with zipfile.ZipFile(archive_path, "r") as zf:
-                            zf.extractall(extract_dir, pwd=pwd)
-                    await asyncio.to_thread(_do_zip)
-                    return
-                elif ext == ".7z" and PY7ZR_OK:
-                    def _do_7z():
-                        with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
-                            sz.extractall(extract_dir)
-                    await asyncio.to_thread(_do_7z)
-                    return
-                elif ext == ".rar" and RARFILE_OK:
-                    def _do_rar():
-                        with rarfile.RarFile(archive_path) as rf:
-                            if password:
-                                rf.setpassword(password)
-                            rf.extractall(extract_dir)
-                    await asyncio.to_thread(_do_rar)
-                    return
-            except Exception as error:
-                fallback_error = error
-            raise RuntimeError(
-                f"فشل 7-Zip والمكتبة الاحتياطية. 7-Zip: {seven_zip_error}; "
-                f"المكتبة: {fallback_error or 'لا توجد مكتبة احتياطية مناسبة'}"
-            )
 
-    # عند عدم تثبيت 7-Zip نستخدم المكتبات الحالية.
-    if ext == ".zip":
-        def _do_zip():
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                zf.extractall(extract_dir, pwd=pwd)
-        await asyncio.to_thread(_do_zip)
-    elif ext == ".7z":
-        if not PY7ZR_OK:
-            raise RuntimeError("مكتبة py7zr غير مثبتة، وبرنامج 7-Zip غير موجود على السيرفر.")
-        def _do_7z():
-            with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
-                sz.extractall(extract_dir)
-        await asyncio.to_thread(_do_7z)
-    elif ext == ".rar":
-        if not RARFILE_OK:
-            raise RuntimeError("مكتبة rarfile غير مثبتة، وبرنامج 7-Zip غير موجود على السيرفر.")
-        def _do_rar():
-            with rarfile.RarFile(archive_path) as rf:
-                if password:
-                    rf.setpassword(password)
-                rf.extractall(extract_dir)
-        await asyncio.to_thread(_do_rar)
-    else:
-        raise ValueError(f"صيغة غير مدعومة: {ext}")
+    # المكتبات الاحتياطية لا تتعامل كلها مع الأرشيفات متعددة الأجزاء.
+    # لو ظهر خطأ volume من py7zr، نعرض السبب الحقيقي بدل رسالة فشل عامة.
+    fallback_error = None
+    try:
+        if ext == ".zip":
+            def _do_zip():
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    bad_member = zf.testzip()
+                    if bad_member:
+                        raise RuntimeError(f"ملف تالف داخل الأرشيف: {bad_member}")
+                    zf.extractall(extract_dir, pwd=pwd)
+            await asyncio.to_thread(_do_zip)
+            return
+        elif ext == ".7z" and PY7ZR_OK:
+            def _do_7z():
+                with py7zr.SevenZipFile(archive_path, mode="r", password=password) as sz:
+                    sz.extractall(extract_dir)
+            await asyncio.to_thread(_do_7z)
+            return
+        elif ext == ".rar" and RARFILE_OK:
+            def _do_rar():
+                with rarfile.RarFile(archive_path) as rf:
+                    if password:
+                        rf.setpassword(password)
+                    rf.extractall(extract_dir)
+            await asyncio.to_thread(_do_rar)
+            return
+        elif ext not in {".zip", ".7z", ".rar"}:
+            raise ValueError(f"صيغة غير مدعومة: {ext}")
+        elif ext == ".7z" and not PY7ZR_OK:
+            raise RuntimeError("مكتبة py7zr غير مثبتة.")
+        elif ext == ".rar" and not RARFILE_OK:
+            raise RuntimeError("مكتبة rarfile غير مثبتة.")
+    except Exception as error:
+        fallback_error = error
+
+    error_text = str(fallback_error or seven_zip_error or "سبب غير معروف")
+    if "Need to start from first volume" in error_text or "first volume" in error_text.lower():
+        raise RuntimeError(
+            "الأرشيف متعدد الأجزاء، والملف الذي وصل للبوت ليس بداية الأرشيف. "
+            "لا يمكن فك الجزء الحالي منفردًا. ارفع الجزء الأول وجميع الأجزاء "
+            "بنفس أسمائها، أو أعد تجميع الأجزاء على جهازك ثم أرسل الأرشيف كاملًا."
+        )
+
+    if seven_zip_error:
+        raise RuntimeError(
+            f"تعذر فك الأرشيف. 7-Zip: {seven_zip_error}; "
+            f"المحاولة الاحتياطية: {fallback_error or 'لم تتوفر مكتبة مناسبة' }"
+        )
+    raise RuntimeError(f"تعذر فك الأرشيف باستخدام المكتبة المتاحة: {error_text}")
 
 @bot.on_callback_query(filters.regex(r"^repack_archive_help$"))
 async def repack_archive_help_callback(client, callback_query):
