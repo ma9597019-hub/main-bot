@@ -255,21 +255,64 @@ _resend_last_attempt = {}
 LOGIN_COOLDOWN_SECONDS = 120
 RESEND_COOLDOWN_SECONDS = 120
 
+_user_queues = {}
+_user_queue_workers = {}
+MAX_QUEUED = 10
+
+async def _queue_worker(user_id):
+    """ينفذ طلبات المستخدم واحد ورا التاني."""
+    queue = _user_queues[user_id]
+    while not queue.empty():
+        job, message = queue.get_nowait()
+        try:
+            async with _user_operation_locks.setdefault(user_id, asyncio.Lock()):
+                await job()
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            logging.exception("queued job failed")
+            try:
+                await message.reply_text(f"❌ خطأ: `{error}`")
+            except Exception:
+                pass
+    _user_queue_workers.pop(user_id, None)
+
+def clear_user_queue(user_id):
+    queue = _user_queues.get(user_id)
+    count = 0
+    while queue and not queue.empty():
+        queue.get_nowait()
+        count += 1
+    return count
+
 def serialize_user_operation(fn):
     @functools.wraps(fn)
     async def wrapper(client, message, *args, **kwargs):
         user_id = kwargs.get("user_id_override") or getattr(getattr(message, "from_user", None), "id", None)
         if user_id is None:
             return await fn(client, message, *args, **kwargs)
-        lock = _user_operation_locks.setdefault(user_id, asyncio.Lock())
-        if lock.locked():
-            try:
-                await message.reply_text("⏳ فيه عملية شغالة بالفعل على حسابك. انتظر انتهائها قبل بدء عملية أخرى.")
-            except Exception:
-                pass
+        queue = _user_queues.setdefault(user_id, asyncio.Queue())
+        if queue.qsize() >= MAX_QUEUED:
+            await message.reply_text(f"⚠️ الطابور ممتلئ ({MAX_QUEUED} طلبات). استنى لما يخلص بعضها.")
             return
-        async with lock:
-            return await fn(client, message, *args, **kwargs)
+        # احفظ اختيارات الطلب وقت إرساله، عشان طلب تاني ما يغيرهاش
+        user = users.get(user_id, {})
+        mode = user.get("mode", "zip")
+        repack = user.pop("auto_repack_download", False)
+
+        async def job():
+            current = users.get(user_id)
+            if current is not None:
+                current["mode"] = mode
+                current["auto_repack_download"] = repack
+            await fn(client, message, *args, **kwargs)
+
+        queue.put_nowait((job, message))
+        worker = _user_queue_workers.get(user_id)
+        if worker and not worker.done():
+            await message.reply_text(f"🕐 اتضاف للطابور، ترتيبه: {queue.qsize()}")
+        else:
+            _user_queue_workers[user_id] = asyncio.create_task(_queue_worker(user_id))
     return wrapper
 
 MAX_ZIP_SIZE_BYTES = 20 * 1024 * 1024 * 1024  # 20 GB للضغط
@@ -1312,7 +1355,7 @@ async def cancel_command(client, message):
     ensure_user(user_id)
     users[user_id]["state"] = None
     users[user_id].pop("thumb_data", None)
-    cancelled = 0
+    cancelled = clear_user_queue(user_id)
     for task_id, event in list(active_tasks.items()):
         if task_id.startswith(f"{user_id}_"):
             event.set()
@@ -1331,7 +1374,7 @@ async def multi_scrape_help_callback(client, callback_query):
         "🔗 الرابط الأول: https://t.me/channel/100\n"
         "🔗 الرابط الأخير: https://t.me/channel/200\n\n"
         "وسيتم سحب الرسائل من 100 إلى 200 بكامل محتواها.\n"
-        "⚡ الحد الحالي: 500 رسالة في العملية الواحدة.\n\n💡 أو استخدم الأمر: /multi"
+        "💡 أو استخدم الأمر: /multi"
     )
 
 @bot.on_callback_query(filters.regex("^unzip_help$"))
@@ -2559,10 +2602,6 @@ async def run_message_range_download(client, message, first_link, last_link, for
     start_id = min(first["message_id"], last["message_id"])
     end_id = max(first["message_id"], last["message_id"])
     count = end_id - start_id + 1
-
-    if count > 500:
-        await message.reply_text("⚠️ الحد الأقصى للسحب المتعدد هو 500 رسالة.")
-        return
 
     folder = get_user_folder(user_id)
     status_msg = await message.reply_text(f"🚀 بدء السحب للرسائل من `{start_id}` إلى `{end_id}`...")
