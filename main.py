@@ -2076,7 +2076,6 @@ class _FloodLogHandler(logging.Handler):
             m = re.search(r"Waiting for (\d+(?:\.\d+)?) seconds before continuing", record.getMessage())
             if m:
                 DL_STATE["flood_until"] = time.time() + float(m.group(1))
-                print(f"⏳ Telegram طلب الانتظار {m.group(1)} ثانية (ينتظر تلقائياً ثم يكمل)")
         except Exception:
             pass
 
@@ -2633,9 +2632,7 @@ async def run_message_range_download(client, message, first_link, last_link, for
                 if stats["current"]:
                     extra += f"\n▪️ الحالي: `{stats['current']}`"
                 _left = DL_STATE["flood_until"] - now
-                if _left > 0:
-                    extra += f"\n⏳ Telegram طلب انتظار {int(_left)} ثانية (حماية من كثرة الطلبات)"
-                elif speed < 500 * 1024 and now - (stats["t0"] or now) > 20:
+                if _left <= 0 and speed < 500 * 1024 and now - (stats["t0"] or now) > 20:
                     extra += "\n⚠️ السرعة بطيئة" + ("" if TGCRYPTO_OK else " — TgCrypto غير مثبت على السيرفر!")
                 text = _progress_card("جودة أصلية — بث مباشر ⚡", got, stats["dl_total"], speed, eta, "bytes", extra)
             else:
